@@ -4202,39 +4202,40 @@ class RecruiterJobListView(APIView):
         )
 
         # 11. Location Hierarchy & JobLocation (ERD Section 6 & 4)
+        # Attach existing active Catalog locations when present; if HR typed a custom
+        # location not in the catalog, create it with is_active=False so it attaches to
+        # this job without polluting Super Admin's active Catalog -> Locations list.
         state_str = (data.get('state') or 'Tamil Nadu').strip()
         district_str = (data.get('district') or '').strip()
         city_str = (data.get('city') or '').strip()
+        locality_str = (data.get('locality') or '').strip()
 
-        state_loc, _ = Location.objects.get_or_create(
-            name__iexact=state_str,
-            defaults={'name': state_str, 'location_type': Location.LocationType.STATE, 'is_active': True}
-        )
+        def _resolve_job_loc(name_val, loc_type, parent_obj=None):
+            if not name_val:
+                return None
+            existing = Location.objects.filter(
+                name__iexact=name_val, location_type=loc_type, is_active=True
+            ).first()
+            if existing:
+                return existing
+            inactive_existing = Location.objects.filter(
+                name__iexact=name_val, location_type=loc_type, parent=parent_obj
+            ).first()
+            if inactive_existing:
+                return inactive_existing
+            return Location.objects.create(
+                name=name_val,
+                location_type=loc_type,
+                parent=parent_obj,
+                is_active=False,
+            )
 
-        dist_loc = None
-        if district_str:
-            dist_loc = Location.objects.filter(name__iexact=district_str).first()
-            if not dist_loc:
-                dist_loc = Location.objects.create(
-                    name=district_str,
-                    location_type=Location.LocationType.DISTRICT,
-                    parent=state_loc,
-                    is_active=True
-                )
+        state_loc = _resolve_job_loc(state_str, Location.LocationType.STATE, None)
+        dist_loc = _resolve_job_loc(district_str, Location.LocationType.DISTRICT, state_loc)
+        city_loc = _resolve_job_loc(city_str, Location.LocationType.CITY, dist_loc or state_loc)
+        locality_loc = _resolve_job_loc(locality_str, Location.LocationType.LOCALITY, city_loc or dist_loc or state_loc)
 
-        city_loc = None
-        if city_str:
-            parent_loc = dist_loc or state_loc
-            city_loc = Location.objects.filter(name__iexact=city_str).first()
-            if not city_loc:
-                city_loc = Location.objects.create(
-                    name=city_str,
-                    location_type=Location.LocationType.CITY,
-                    parent=parent_loc,
-                    is_active=True
-                )
-
-        target_loc = city_loc or dist_loc or state_loc
+        target_loc = locality_loc or city_loc or dist_loc or state_loc
         if target_loc:
             JobLocation.objects.get_or_create(job=job, location=target_loc)
 

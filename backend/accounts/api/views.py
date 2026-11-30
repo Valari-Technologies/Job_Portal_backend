@@ -993,8 +993,18 @@ class AuditEventListView(generics.ListAPIView):
         queryset = AuditEvent.objects.select_related('actor').order_by('-timestamp', '-id')
 
         if user.role == User.Role.ADMIN:
+            admin_hr_ids = list(
+                User.objects.filter(role=User.Role.HR, created_by=user).values_list('id', flat=True)
+            )
+            admin_hr_profile_ids = list(
+                HRProfile.objects.filter(user_id__in=admin_hr_ids).values_list('id', flat=True)
+            )
+            target_id_strs = [str(i) for i in (admin_hr_ids + admin_hr_profile_ids)]
             queryset = queryset.filter(
-                Q(actor=user) | Q(actor_email=user.email) | Q(target_type='EMPLOYER') | Q(action__icontains='RECRUITER')
+                Q(actor=user) |
+                Q(actor_email=user.email) |
+                Q(actor_id__in=admin_hr_ids) |
+                (Q(target_id__in=target_id_strs) & Q(target_type__in=['User', 'HRProfile', 'EMPLOYER', 'Employer']))
             )
 
         start_date = self.request.query_params.get('start_date', '').strip()
@@ -1312,6 +1322,17 @@ class UserStatusUpdateView(APIView):
             request=request
         )
 
+        if target_user.role == User.Role.HR and target_user.created_by and target_user.created_by != request.user and target_user.created_by.role == User.Role.ADMIN:
+            comp_name = getattr(getattr(target_user, 'hr_profile', None), 'company_name', None) or target_user.email
+            Notification.objects.create(
+                user=target_user.created_by,
+                notification_type='RECRUITER_STATUS_UPDATED',
+                title=f"Recruiter Status Updated: {new_status}",
+                message=f"Super Admin updated recruiter '{comp_name}' status from {old_status} to {new_status}.",
+                reference_type='User',
+                reference_id=target_user.id
+            )
+
         return Response({
             "message": f"User status updated to {new_status}.",
             "user_id": target_user.id,
@@ -1461,6 +1482,17 @@ class EmployerVerificationDecisionView(APIView):
                 reference_type='EmployerVerification',
                 reference_id=verification.id
             )
+
+            if user.created_by and user.created_by != request.user and user.created_by.role == User.Role.ADMIN:
+                comp_name = hr_profile.company_name or user.email
+                Notification.objects.create(
+                    user=user.created_by,
+                    notification_type='RECRUITER_STATUS_UPDATED',
+                    title=f"Recruiter Verification {decision.capitalize()}",
+                    message=f"Super Admin marked your recruiter '{comp_name}' as {decision}." + (f" Reason: {reason}" if reason else ""),
+                    reference_type='User',
+                    reference_id=user.id
+                )
 
             log_audit_event(
                 actor=request.user,
@@ -5266,9 +5298,7 @@ class AdminDashboardView(APIView):
         # Base recruiter queryset
         recruiter_qs = User.objects.filter(role=User.Role.HR).exclude(status=User.Status.DELETED)
         if user.role == User.Role.ADMIN:
-            admin_created = recruiter_qs.filter(created_by=user)
-            if admin_created.exists():
-                recruiter_qs = admin_created
+            recruiter_qs = recruiter_qs.filter(created_by=user)
 
         total_recruiters = recruiter_qs.count()
         active_recruiters = recruiter_qs.filter(status=User.Status.ACTIVE).count()

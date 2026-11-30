@@ -1565,6 +1565,24 @@ class JobReviewQueueView(generics.ListAPIView):
         status_param = self.request.query_params.get('status', '').strip().upper()
         if status_param == 'ALL':
             pass
+        elif status_param == 'EXPIRED':
+            queryset = queryset.filter(
+                Q(status=Job.Status.EXPIRED) |
+                Q(
+                    status__in=[Job.Status.PUBLISHED, Job.Status.PENDING_REVIEW],
+                    application_deadline__isnull=False,
+                    application_deadline__lt=today
+                )
+            )
+        elif status_param == 'CLOSED_EXPIRED':
+            queryset = queryset.filter(
+                Q(status__in=[Job.Status.CLOSED, Job.Status.EXPIRED]) |
+                Q(
+                    status__in=[Job.Status.PUBLISHED, Job.Status.PENDING_REVIEW],
+                    application_deadline__isnull=False,
+                    application_deadline__lt=today
+                )
+            )
         elif status_param:
             queryset = queryset.filter(status=status_param)
         else:
@@ -4289,14 +4307,19 @@ class AdminAnalyticsView(APIView):
         check_and_update_job_expiry()
 
         range_param = request.query_params.get('range', '30')
-        state_param = request.query_params.get('state', 'all').lower()
+        state_param = (request.query_params.get('state') or 'all').strip()
+        district_param = (request.query_params.get('district') or 'all').strip()
 
-        # Location scope chosen in the Super Admin header ("All India" == no filter)
+        # Location scope chosen in the Analytics dropdown or Super Admin header ("All India" / "all" == no filter)
         loc_state = (request.query_params.get('loc_state') or '').strip()
         loc_district = (request.query_params.get('loc_district') or '').strip()
         if loc_state.lower() in ('', 'all india', 'india', 'all'):
             loc_state = ''
             loc_district = ''
+        if not loc_state and state_param.lower() not in ('', 'all', 'all india', 'india'):
+            loc_state = state_param.replace('-', ' ').strip()
+        if not loc_district and district_param.lower() not in ('', 'all', 'all districts'):
+            loc_district = district_param.replace('-', ' ').strip()
 
         def _chain_q(prefix):
             """Q matching a Location FK (or any of its ancestors) by state / district name."""
@@ -4481,7 +4504,16 @@ class AdminAnalyticsView(APIView):
 
         # 4. Location & District Distribution (Live query from database for active jobs)
         district_map = {}
-        for loc in Location.objects.all():
+        loc_qs = Location.objects.all()
+        if location_scoped:
+            loc_levels = ['name__iexact', 'parent__name__iexact', 'parent__parent__name__iexact', 'parent__parent__parent__name__iexact']
+            loc_q = Q()
+            if loc_state:
+                loc_q &= functools.reduce(operator.or_, [Q(**{lv: loc_state}) for lv in loc_levels])
+            if loc_district:
+                loc_q &= functools.reduce(operator.or_, [Q(**{lv: loc_district}) for lv in loc_levels])
+            loc_qs = loc_qs.filter(loc_q)
+        for loc in loc_qs:
             name = loc.name
             state_name = loc.get_state() or "Tamil Nadu"
 

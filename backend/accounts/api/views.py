@@ -936,6 +936,43 @@ class LocationListView(generics.ListCreateAPIView):
 
         return queryset
 
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+
+        parent_map = dict(Location.objects.values_list('id', 'parent_id'))
+
+        def walk_ancestors(loc_id):
+            visited = set()
+            curr = loc_id
+            while curr and curr not in visited:
+                visited.add(curr)
+                yield curr
+                curr = parent_map.get(curr)
+
+        active_jobs_sets = {}
+        active_jobs = Job.objects.filter(
+            status__in=['PUBLISHED', 'ACTIVE']
+        ).prefetch_related('job_locations').select_related('hr')
+
+        for job in active_jobs:
+            loc_ids = [jl.location_id for jl in job.job_locations.all() if jl.location_id]
+            if not loc_ids and job.hr_id and job.hr.location_id:
+                loc_ids = [job.hr.location_id]
+            for lid in loc_ids:
+                for anc_id in walk_ancestors(lid):
+                    active_jobs_sets.setdefault(anc_id, set()).add(job.id)
+
+        candidates_sets = {}
+        for cand_id, lid in CandidateProfile.objects.exclude(
+            user__status=User.Status.DELETED
+        ).filter(location_id__isnull=False).values_list('id', 'location_id'):
+            for anc_id in walk_ancestors(lid):
+                candidates_sets.setdefault(anc_id, set()).add(cand_id)
+
+        context['active_jobs_map'] = {k: len(v) for k, v in active_jobs_sets.items()}
+        context['candidates_count_map'] = {k: len(v) for k, v in candidates_sets.items()}
+        return context
+
 
 class StandardResultsSetPagination(PageNumberPagination):
     page_size = 10

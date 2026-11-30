@@ -1441,6 +1441,8 @@ class LocationSerializer(serializers.ModelSerializer):
     full_path = serializers.CharField(source='get_full_path', read_only=True)
     state = serializers.CharField(source='get_state', read_only=True)
     district = serializers.CharField(source='get_district', read_only=True)
+    active_jobs = serializers.SerializerMethodField()
+    candidates_count = serializers.SerializerMethodField()
 
     class Meta:
         model = Location
@@ -1453,10 +1455,24 @@ class LocationSerializer(serializers.ModelSerializer):
             'full_path',
             'state',
             'district',
+            'active_jobs',
+            'candidates_count',
             'created_at',
             'updated_at',
         )
-        read_only_fields = ('id', 'full_path', 'state', 'district', 'created_at', 'updated_at')
+        read_only_fields = ('id', 'full_path', 'state', 'district', 'active_jobs', 'candidates_count', 'created_at', 'updated_at')
+
+    def get_active_jobs(self, obj):
+        active_jobs_map = self.context.get('active_jobs_map')
+        if active_jobs_map is not None:
+            return active_jobs_map.get(obj.id, 0)
+        return 0
+
+    def get_candidates_count(self, obj):
+        candidates_count_map = self.context.get('candidates_count_map')
+        if candidates_count_map is not None:
+            return candidates_count_map.get(obj.id, 0)
+        return 0
 
     def validate(self, attrs):
         location_type = attrs.get('location_type')

@@ -274,6 +274,17 @@ class ChangePasswordView(APIView):
         user.set_password(new_password)
         user.save()
 
+        log_audit_event(
+            actor=user,
+            action='PASSWORD_CHANGE',
+            target_type='User',
+            target_id=user.id,
+            target_repr=f"{user.email} ({user.role})",
+            outcome='SUCCESS',
+            description=f"{user.role} changed account password",
+            request=request
+        )
+
         return Response({
             "success": True,
             "message": "Password updated successfully! Please use your new password next time you sign in."

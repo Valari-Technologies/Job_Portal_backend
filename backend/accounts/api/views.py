@@ -471,7 +471,7 @@ class EmployerProfileView(APIView):
             )
         
         profile, _ = HRProfile.objects.get_or_create(user=request.user)
-        serializer = EmployerProfileSerializer(profile)
+        serializer = EmployerProfileSerializer(profile, context={'request': request})
         return Response(serializer.data, status=status.HTTP_200_OK)
 
     def patch(self, request):
@@ -490,9 +490,28 @@ class EmployerProfileView(APIView):
                 status=status.HTTP_403_FORBIDDEN
             )
 
-        serializer = EmployerProfileSerializer(profile, data=request.data, partial=True)
+        serializer = EmployerProfileSerializer(profile, data=request.data, partial=True, context={'request': request})
         serializer.is_valid(raise_exception=True)
         serializer.save()
+
+        # Handle company_logo / profile_photo updates cleanly (supports data URLs, URLs, or clearing)
+        if 'company_logo' in request.data or 'profile_photo' in request.data:
+            logo_val = request.data.get('company_logo') if 'company_logo' in request.data else request.data.get('profile_photo')
+            extra = dict(profile.extra_data or {})
+            if not logo_val:
+                extra.pop('avatar_data_url', None)
+                profile.company_logo = None
+                if request.user.profile_picture:
+                    request.user.profile_picture = None
+                    request.user.save(update_fields=['profile_picture', 'updated_at'])
+            elif isinstance(logo_val, str) and logo_val.startswith('data:image/'):
+                extra['avatar_data_url'] = logo_val
+                profile.company_logo = None
+            else:
+                extra.pop('avatar_data_url', None)
+                profile.company_logo = logo_val
+            profile.extra_data = extra
+            profile.save(update_fields=['extra_data', 'company_logo', 'updated_at'])
 
         # Sync User fields if full_name or phone_number sent
         full_name = request.data.get('full_name') or request.data.get('fullName')
@@ -506,7 +525,10 @@ class EmployerProfileView(APIView):
             request.user.phone_number = request.data['phone_number']
             request.user.save(update_fields=['phone_number', 'updated_at'])
 
-        return Response(serializer.data, status=status.HTTP_200_OK)
+        return Response(
+            EmployerProfileSerializer(profile, context={'request': request}).data,
+            status=status.HTTP_200_OK
+        )
 
 
 class PasswordResetRequestView(APIView):

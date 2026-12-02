@@ -1375,6 +1375,8 @@ class EmployerProfileSerializer(serializers.ModelSerializer):
     status = serializers.CharField(source='user.status', read_only=True)
     phone_number = serializers.CharField(source='user.phone_number', read_only=True)
     linkedin_url = serializers.SerializerMethodField()
+    company_logo = serializers.SerializerMethodField()
+    profile_photo = serializers.SerializerMethodField()
 
     class Meta:
         model = HRProfile
@@ -1394,6 +1396,7 @@ class EmployerProfileSerializer(serializers.ModelSerializer):
             'company_address',
             'company_description',
             'company_logo',
+            'profile_photo',
             'designation',
             'location',
             'verification_status',
@@ -1410,6 +1413,12 @@ class EmployerProfileSerializer(serializers.ModelSerializer):
         if isinstance(getattr(obj, 'extra_data', None), dict):
             return obj.extra_data.get('linkedin_url') or ''
         return ''
+
+    def get_company_logo(self, obj):
+        return resolve_user_photo(getattr(obj, 'user', None), self.context.get('request')) or getattr(obj, 'company_logo', None)
+
+    def get_profile_photo(self, obj):
+        return self.get_company_logo(obj)
 
 
 class PasswordResetRequestSerializer(serializers.Serializer):

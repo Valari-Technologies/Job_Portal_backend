@@ -1441,6 +1441,13 @@ class EmployerVerificationDecisionView(APIView):
                 user.is_active = True
                 user.save()
 
+            # When an employer is REJECTED or SUSPENDED, close any live published jobs
+            if decision in ['REJECTED', 'SUSPENDED']:
+                Job.objects.filter(
+                    hr=hr_profile,
+                    status__in=[Job.Status.PUBLISHED, 'ACTIVE']
+                ).update(status=Job.Status.CLOSED)
+
             # Update all existing PENDING verification rows for this employer to match decision
             pending_verifs = EmployerVerification.objects.filter(
                 employer=hr_profile,
@@ -1678,6 +1685,20 @@ class JobReviewDecisionView(APIView):
                     {"detail": "Employers are not authorized to review their own job postings."},
                     status=status.HTTP_403_FORBIDDEN
                 )
+
+            # Only APPROVED and ACTIVE employers can have jobs approved & published
+            if action == 'APPROVED':
+                if job.hr.verification_status != 'APPROVED' or job.hr.user.status != User.Status.ACTIVE:
+                    return Response(
+                        {
+                            "detail": (
+                                f"Cannot approve job: Employer '{job.hr.company_name or job.hr.user.email}' "
+                                f"is '{job.hr.verification_status}' (Account: '{job.hr.user.status}'). "
+                                "Only APPROVED and ACTIVE employers can have jobs published."
+                            )
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
 
             # Prevent duplicate decisions if job is already decided
             if job.status not in ['PENDING_REVIEW', 'DRAFT', 'REJECTED']:

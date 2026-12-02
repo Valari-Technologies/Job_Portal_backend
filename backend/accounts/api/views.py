@@ -156,6 +156,40 @@ class AdminCreateUserView(generics.CreateAPIView):
 
         self.perform_create(serializer)
         new_user = serializer.instance
+        send_invite = bool(request.data.get('send_invite'))
+        setup_email_sent = False
+
+        if send_invite and new_user and new_user.email:
+            uid = urlsafe_base64_encode(force_bytes(new_user.pk))
+            token = default_token_generator.make_token(new_user)
+            frontend_origin = (
+                request.META.get('HTTP_ORIGIN')
+                or getattr(settings, 'FRONTEND_URL', None)
+                or 'http://localhost:5173'
+            )
+            setup_link = f"{frontend_origin.rstrip('/')}/reset-password/{uid}/{token}"
+            try:
+                send_mail(
+                    subject="TN Jobz - Set Up Your Account Password",
+                    message=(
+                        f"Hello {new_user.get_full_name() or new_user.username},\n\n"
+                        f"Your account has been created on TN Jobz.\n"
+                        f"Please click the link below to set your password and activate your login:\n"
+                        f"{setup_link}\n\n"
+                        f"This link is valid for 24 hours."
+                    ),
+                    from_email=None,
+                    recipient_list=[new_user.email],
+                    fail_silently=True,
+                )
+                setup_email_sent = True
+            except Exception:
+                pass
+            print("\n==================================================")
+            print(f"[ACCOUNT SETUP EMAIL] Recipient: {new_user.email}")
+            print(f"[SETUP LINK]: {setup_link}")
+            print("==================================================\n")
+
         if target_role == User.Role.HR and new_user:
             try:
                 AuditEvent.objects.create(
@@ -173,7 +207,8 @@ class AdminCreateUserView(generics.CreateAPIView):
 
         return Response(
             {
-                "message": f"{target_role} account created successfully.",
+                "message": f"{target_role} account created successfully." + (" Account setup email sent." if setup_email_sent else ""),
+                "setup_email_sent": setup_email_sent,
                 "user": serializer.data
             },
             status=status.HTTP_201_CREATED

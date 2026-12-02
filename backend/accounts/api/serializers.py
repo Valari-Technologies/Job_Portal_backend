@@ -575,9 +575,10 @@ class AdminCreateUserSerializer(serializers.ModelSerializer):
     """
     Serializer used by Super Admin to create ADMIN or HR accounts.
     """
-    password = serializers.CharField(write_only=True, style={'input_type': 'password'})
-    confirm_password = serializers.CharField(write_only=True, required=False, allow_blank=True, style={'input_type': 'password'})
-    confirmPassword = serializers.CharField(write_only=True, required=False, allow_blank=True, style={'input_type': 'password'})
+    password = serializers.CharField(write_only=True, required=False, allow_blank=True, allow_null=True, style={'input_type': 'password'})
+    confirm_password = serializers.CharField(write_only=True, required=False, allow_blank=True, allow_null=True, style={'input_type': 'password'})
+    confirmPassword = serializers.CharField(write_only=True, required=False, allow_blank=True, allow_null=True, style={'input_type': 'password'})
+    send_invite = serializers.BooleanField(required=False, default=False, write_only=True)
     full_name = serializers.CharField(required=False, allow_blank=True)
     fullName = serializers.CharField(required=False, allow_blank=True)
     name = serializers.CharField(required=False, allow_blank=True)
@@ -605,7 +606,8 @@ class AdminCreateUserSerializer(serializers.ModelSerializer):
     gender = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     expected_salary_min = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, allow_null=True)
     expected_salary_max = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, allow_null=True)
-    preferred_job_type = serializers.CharField(required=False, allow_blank=True)
+    preferred_job_type = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    preferred_work_mode = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     preferred_work_mode_id = serializers.IntegerField(required=False, allow_null=True)
 
     class Meta:
@@ -616,6 +618,7 @@ class AdminCreateUserSerializer(serializers.ModelSerializer):
             'password',
             'confirm_password',
             'confirmPassword',
+            'send_invite',
             'full_name',
             'fullName',
             'name',
@@ -645,6 +648,7 @@ class AdminCreateUserSerializer(serializers.ModelSerializer):
             'expected_salary_min',
             'expected_salary_max',
             'preferred_job_type',
+            'preferred_work_mode',
             'preferred_work_mode_id',
             'designation',
         )
@@ -670,25 +674,34 @@ class AdminCreateUserSerializer(serializers.ModelSerializer):
         return value
 
     def validate(self, attrs):
+        send_invite = bool(attrs.get('send_invite'))
         password = attrs.get('password')
         confirm_password = attrs.get('confirmPassword') or attrs.get('confirm_password')
 
-        if confirm_password and password != confirm_password:
-            raise serializers.ValidationError({"confirmPassword": "Passwords do not match."})
+        if not send_invite:
+            if not password:
+                raise serializers.ValidationError({"password": "Password is required."})
+            if confirm_password and password != confirm_password:
+                raise serializers.ValidationError({"confirmPassword": "Passwords do not match."})
 
-        # Apply Django password validators
-        raw_name = attrs.get('full_name') or attrs.get('fullName') or attrs.get('name') or f"{attrs.get('first_name', '')} {attrs.get('last_name', '')}".strip()
-        names = raw_name.split(' ', 1) if raw_name else ['', '']
-        dummy_user = User(
-            username=attrs.get('email', ''),
-            email=attrs.get('email', ''),
-            first_name=names[0],
-            last_name=names[1] if len(names) > 1 else ''
-        )
-        try:
-            validate_password(password, dummy_user)
-        except DjangoValidationError as exc:
-            raise serializers.ValidationError({"password": list(exc.messages)})
+        phone = (attrs.get('phone_number') or attrs.get('mobile_number') or '').strip()
+        if phone and User.objects.filter(phone_number=phone).exists():
+            raise serializers.ValidationError({"phone_number": "An account with this mobile number already exists. Please use a different mobile number."})
+
+        if not send_invite:
+            # Apply Django password validators
+            raw_name = attrs.get('full_name') or attrs.get('fullName') or attrs.get('name') or f"{attrs.get('first_name', '')} {attrs.get('last_name', '')}".strip()
+            names = raw_name.split(' ', 1) if raw_name else ['', '']
+            dummy_user = User(
+                username=attrs.get('email', ''),
+                email=attrs.get('email', ''),
+                first_name=names[0],
+                last_name=names[1] if len(names) > 1 else ''
+            )
+            try:
+                validate_password(password, dummy_user)
+            except DjangoValidationError as exc:
+                raise serializers.ValidationError({"password": list(exc.messages)})
 
         return attrs
 
@@ -696,6 +709,9 @@ class AdminCreateUserSerializer(serializers.ModelSerializer):
         validated_data.pop('account_email', None)
         validated_data.pop('confirmPassword', None)
         validated_data.pop('confirm_password', None)
+        send_invite = bool(validated_data.pop('send_invite', False))
+        if send_invite or not validated_data.get('password'):
+            validated_data['password'] = None
         company_name = validated_data.pop('company_name', None)
         company_email = validated_data.pop('company_email', None)
         company_phone = validated_data.pop('company_phone', None)
@@ -713,6 +729,7 @@ class AdminCreateUserSerializer(serializers.ModelSerializer):
         expected_salary_min = validated_data.pop('expected_salary_min', None)
         expected_salary_max = validated_data.pop('expected_salary_max', None)
         preferred_job_type = validated_data.pop('preferred_job_type', None)
+        preferred_work_mode = validated_data.pop('preferred_work_mode', None)
         preferred_work_mode_id = validated_data.pop('preferred_work_mode_id', None)
         if mobile_number and not validated_data.get('phone_number'):
             validated_data['phone_number'] = mobile_number
@@ -786,9 +803,19 @@ class AdminCreateUserSerializer(serializers.ModelSerializer):
                 if user.phone_number:
                     profile.phone = user.phone_number
                 if profile_photo:
-                    profile.profile_photo = profile_photo
+                    if isinstance(profile_photo, str) and profile_photo.startswith('data:image/'):
+                        extra = dict(profile.extra_data or {})
+                        extra['avatar_data_url'] = profile_photo
+                        profile.extra_data = extra
+                    else:
+                        profile.profile_photo = profile_photo
                 if date_of_birth:
                     profile.dob = date_of_birth
+                    try:
+                        from datetime import date
+                        profile.date_of_birth = date.fromisoformat(str(date_of_birth).strip())
+                    except ValueError:
+                        pass
                 if gender:
                     profile.gender = gender
                 if location_id:
@@ -801,6 +828,13 @@ class AdminCreateUserSerializer(serializers.ModelSerializer):
                     profile.preferred_job_type = preferred_job_type
                 if preferred_work_mode_id:
                     profile.preferred_work_mode_id = preferred_work_mode_id
+                elif preferred_work_mode and str(preferred_work_mode).strip():
+                    from accounts.models import WorkMode
+                    wm_name = str(preferred_work_mode).strip()
+                    wm_obj = WorkMode.objects.filter(name__iexact=wm_name).first()
+                    if not wm_obj:
+                        wm_obj = WorkMode.objects.create(name=wm_name)
+                    profile.preferred_work_mode = wm_obj
                 profile.save()
             elif user.role == User.Role.HR:
                 profile, _ = HRProfile.objects.get_or_create(user=user)
@@ -956,7 +990,8 @@ class HRRegisterSerializer(serializers.ModelSerializer):
     gender = serializers.CharField(required=False, allow_blank=True)
     expected_salary_min = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, allow_null=True)
     expected_salary_max = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, allow_null=True)
-    preferred_job_type = serializers.CharField(required=False, allow_blank=True)
+    preferred_job_type = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    preferred_work_mode = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     preferred_work_mode_id = serializers.IntegerField(required=False, allow_null=True)
     
     class Meta:
@@ -989,6 +1024,7 @@ class HRRegisterSerializer(serializers.ModelSerializer):
             'expected_salary_min',
             'expected_salary_max',
             'preferred_job_type',
+            'preferred_work_mode',
             'preferred_work_mode_id',
             'company_website',
             'company_address',
@@ -1013,6 +1049,7 @@ class HRRegisterSerializer(serializers.ModelSerializer):
         expected_salary_min = validated_data.pop('expected_salary_min', None)
         expected_salary_max = validated_data.pop('expected_salary_max', None)
         preferred_job_type = validated_data.pop('preferred_job_type', None)
+        preferred_work_mode = validated_data.pop('preferred_work_mode', None)
         preferred_work_mode_id = validated_data.pop('preferred_work_mode_id', None)
         if mobile_number and not validated_data.get('phone_number'):
             validated_data['phone_number'] = mobile_number

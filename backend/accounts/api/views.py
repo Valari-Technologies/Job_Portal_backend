@@ -1401,13 +1401,11 @@ class EmployerVerificationDecisionView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        try:
-            hr_profile = HRProfile.objects.select_related('user').filter(
-                Q(pk=employer_id) | Q(user_id=employer_id)
-            ).first()
-            if not hr_profile:
-                raise HRProfile.DoesNotExist
-        except HRProfile.DoesNotExist:
+        hr_profile = (
+            HRProfile.objects.select_related('user').filter(pk=employer_id).first()
+            or HRProfile.objects.select_related('user').filter(user_id=employer_id).first()
+        )
+        if not hr_profile:
             return Response({"detail": "Employer profile not found."}, status=status.HTTP_404_NOT_FOUND)
 
         # Employer MUST NOT approve/verify their own request
@@ -1438,7 +1436,7 @@ class EmployerVerificationDecisionView(APIView):
                 user.status = User.Status.SUSPENDED
                 user.is_active = False
                 user.save()
-            elif user.status == User.Status.SUSPENDED:
+            elif decision == 'APPROVED' and user.status != User.Status.ACTIVE:
                 user.status = User.Status.ACTIVE
                 user.is_active = True
                 user.save()

@@ -5242,14 +5242,22 @@ class RecruiterCommerceSummaryView(APIView):
         last_method = commerce.get('last_payment_method')
 
         usage_jobs = []
-        for j in jobs_qs.order_by('-created_at')[:10]:
+        running_balance = available_credits
+        plan_duration = (plan_data.get("duration_days") if isinstance(plan_data, dict) else None) or 30
+        for j in jobs_qs.order_by('-created_at', '-id')[:10]:
+            posted_str = j.created_at.strftime("%b %d, %Y") if j.created_at else None
+            credits_used = 1
             usage_jobs.append({
                 "id": str(j.id),
                 "title": j.title,
                 "status": j.status,
-                "created_at": j.created_at.strftime("%b %d, %Y") if j.created_at else None,
-                "credits_used": 1
+                "date": posted_str,
+                "created_at": posted_str,
+                "duration_days": plan_duration,
+                "credits_used": credits_used,
+                "remaining_balance": running_balance
             })
+            running_balance += credits_used
 
         return Response({
             "currency": "INR",

@@ -846,8 +846,15 @@ class EmployerListView(generics.ListAPIView):
         trust_param = self.request.query_params.get('trust_level', '').strip()
         if trust_param and trust_param.lower() != 'all':
             trust_levels = [t.strip().upper() for t in trust_param.split(',') if t.strip()]
-            trust_q = Q(hr_profile__trust_level__in=trust_levels)
-            if 'NEW' in trust_levels:
+            expanded_levels = set(trust_levels)
+            if 'NEW' in expanded_levels:
+                expanded_levels.add('LOW')
+            if 'BASIC' in expanded_levels:
+                expanded_levels.add('MEDIUM')
+            if 'TRUSTED' in expanded_levels:
+                expanded_levels.add('HIGH')
+            trust_q = Q(hr_profile__trust_level__in=list(expanded_levels))
+            if 'NEW' in expanded_levels:
                 trust_q |= Q(hr_profile__trust_level__isnull=True) | Q(hr_profile__trust_level='')
             queryset = queryset.filter(trust_q)
 
@@ -4103,6 +4110,164 @@ class RecruiterInterviewListView(APIView):
         return Response(results, status=status.HTTP_200_OK)
 
 
+def _parse_interview_time(raw_time):
+    from datetime import datetime, time as dt_time
+    text = str(raw_time or '10:00:00').strip()
+    for fmt in ('%I:%M %p', '%I:%M%p', '%H:%M:%S', '%H:%M'):
+        try:
+            return datetime.strptime(text, fmt).time()
+        except ValueError:
+            pass
+    return dt_time(10, 0, 0)
+
+
+def _sync_application_on_interview_change(interview):
+    app = interview.application
+    if not app:
+        return
+    if interview.status == Interview.Status.CANCELLED:
+        has_other_active = Interview.objects.filter(
+            application=app,
+            status__in=[Interview.Status.SCHEDULED, Interview.Status.RESCHEDULED],
+        ).exclude(pk=interview.pk).exists()
+        if not has_other_active and app.status == 'INTERVIEW':
+            app.status = 'SHORTLISTED'
+            app.save(update_fields=['status', 'updated_at'])
+    elif interview.status in [Interview.Status.SCHEDULED, Interview.Status.RESCHEDULED]:
+        if app.status != 'INTERVIEW':
+            app.status = 'INTERVIEW'
+            app.save(update_fields=['status', 'updated_at'])
+    elif interview.status == Interview.Status.COMPLETED and interview.result in ('SELECTED', 'REJECTED'):
+        app.status = interview.result
+        app.save(update_fields=['status', 'updated_at'])
+
+
+class RecruiterInterviewDetailUpdateView(APIView):
+    """
+    Update, cancel, or reschedule a single interview owned by the authenticated recruiter/HR.
+    """
+    permission_classes = (permissions.IsAuthenticated,)
+
+    def patch(self, request, pk):
+        user = request.user
+        if user.role != 'HR' or not hasattr(user, 'hr_profile') or not user.hr_profile:
+            return Response({"detail": "HR Profile required."}, status=status.HTTP_403_FORBIDDEN)
+
+        try:
+            interview = Interview.objects.select_related('application', 'job').get(
+                pk=pk,
+                job__hr=user.hr_profile
+            )
+        except Interview.DoesNotExist:
+            return Response({"detail": "Interview not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        new_status = request.data.get('status')
+        new_result = request.data.get('result')
+        notes = request.data.get('notes')
+        scheduled_date = request.data.get('scheduled_date')
+        scheduled_time = request.data.get('scheduled_time')
+
+        with transaction.atomic():
+            if new_status:
+                normalized_status = str(new_status).upper().strip()
+                if normalized_status in dict(Interview.Status.choices):
+                    interview.status = normalized_status
+
+            if interview.status == Interview.Status.CANCELLED:
+                interview.result = Interview.Result.PENDING
+            elif new_result:
+                normalized_result = str(new_result).upper().strip()
+                if normalized_result in dict(Interview.Result.choices):
+                    interview.result = normalized_result
+
+            if notes is not None:
+                interview.notes = str(notes)
+            if scheduled_date:
+                interview.scheduled_date = scheduled_date
+            if scheduled_time:
+                interview.scheduled_time = _parse_interview_time(scheduled_time)
+
+            interview.save()
+            _sync_application_on_interview_change(interview)
+
+        return Response({
+            "message": "Interview updated successfully.",
+            "id": str(interview.id),
+            "status": interview.status,
+            "result": interview.result,
+            "application_status": interview.application.status if interview.application else None,
+        }, status=status.HTTP_200_OK)
+
+
+class RecruiterInterviewBulkActionView(APIView):
+    """
+    Bulk cancel or reschedule interviews owned by the authenticated recruiter/HR.
+    """
+    permission_classes = (permissions.IsAuthenticated,)
+
+    def post(self, request):
+        user = request.user
+        if user.role != 'HR' or not hasattr(user, 'hr_profile') or not user.hr_profile:
+            return Response({"detail": "HR Profile required."}, status=status.HTTP_403_FORBIDDEN)
+
+        raw_ids = request.data.get('interview_ids') or []
+        action = str(request.data.get('action') or '').upper().strip()
+        if not isinstance(raw_ids, list) or not raw_ids:
+            return Response({"detail": "Select at least one interview."}, status=status.HTTP_400_BAD_REQUEST)
+        if action not in ('CANCEL', 'RESCHEDULE'):
+            return Response({"detail": "Action must be CANCEL or RESCHEDULE."}, status=status.HTTP_400_BAD_REQUEST)
+
+        int_ids = []
+        for rid in raw_ids:
+            try:
+                int_ids.append(int(rid))
+            except (TypeError, ValueError):
+                pass
+
+        if not int_ids:
+            return Response({"detail": "No valid interview IDs provided."}, status=status.HTTP_400_BAD_REQUEST)
+
+        scheduled_date = request.data.get('scheduled_date')
+        scheduled_time = request.data.get('scheduled_time')
+        notes = request.data.get('notes')
+
+        if action == 'RESCHEDULE' and not scheduled_date:
+            return Response({"detail": "New scheduled_date is required to reschedule."}, status=status.HTTP_400_BAD_REQUEST)
+
+        interviews = list(
+            Interview.objects.select_related('application', 'job').filter(
+                id__in=int_ids,
+                job__hr=user.hr_profile
+            )
+        )
+        if not interviews:
+            return Response({"detail": "No matching interviews found."}, status=status.HTTP_404_NOT_FOUND)
+
+        with transaction.atomic():
+            for inv in interviews:
+                if action == 'CANCEL':
+                    inv.status = Interview.Status.CANCELLED
+                    inv.result = Interview.Result.PENDING
+                    if notes is not None:
+                        inv.notes = str(notes)
+                elif action == 'RESCHEDULE':
+                    inv.status = Interview.Status.RESCHEDULED
+                    inv.result = Interview.Result.PENDING
+                    inv.scheduled_date = scheduled_date
+                    if scheduled_time:
+                        inv.scheduled_time = _parse_interview_time(scheduled_time)
+                    if notes is not None:
+                        inv.notes = str(notes)
+                inv.save()
+                _sync_application_on_interview_change(inv)
+
+        return Response({
+            "message": f"{len(interviews)} interview(s) updated successfully.",
+            "updated_count": len(interviews),
+            "action": action,
+        }, status=status.HTTP_200_OK)
+
+
 class RecruiterApplicationSendMessageView(APIView):
     """
     Send an application-linked message to candidate (PRD Section 25).
@@ -5027,7 +5192,7 @@ class RecruiterDashboardView(APIView):
         if user.role == 'HR' and hr_profile:
             jobs_qs = Job.objects.filter(hr=hr_profile)
             apps_qs = Application.objects.filter(job__hr=hr_profile)
-            interviews_qs = Interview.objects.filter(job__hr=hr_profile)
+            interviews_qs = Interview.objects.filter(job__hr=hr_profile).exclude(status=Interview.Status.CANCELLED)
             company_name = hr_profile.company_name or "My Company"
         elif user.is_superuser or user.role == 'ADMIN':
             jobs_qs = Job.objects.all()

@@ -4511,7 +4511,14 @@ class AdminAnalyticsView(APIView):
         verified_employers_count = hr_base.filter(verification_status='APPROVED').count()
         total_employers_count = hr_base.count()
         pending_employers_count = hr_base.filter(verification_status='PENDING').count()
+        active_employers_qs = hr_base.filter(user__status=User.Status.ACTIVE)
+        active_employers_count = active_employers_qs.count()
+        sa_employers_count = active_employers_qs.filter(user__created_by__role=User.Role.SUPER_ADMIN).count()
+        admin_employers_count = active_employers_qs.filter(user__created_by__role=User.Role.ADMIN).count()
         total_candidates_count = cand_base.count()
+        admins_base = User.objects.filter(role=User.Role.ADMIN).exclude(status=User.Status.DELETED)
+        total_admins_count = admins_base.count()
+        active_admins_count = admins_base.filter(status=User.Status.ACTIVE).count()
         total_users_count = User.objects.count()
         interviews_count = apps_base.filter(status__in=['INTERVIEW', 'ACCEPTED', 'SELECTED']).count()
 
@@ -4528,12 +4535,28 @@ class AdminAnalyticsView(APIView):
         prev_emps = hr_base.filter(verification_status='APPROVED', created_at__gte=prev_month_start, created_at__lt=month_start).count()
         emps_change = _pct_change(curr_emps, prev_emps, verified_employers_count)
 
+        curr_active_emps = active_employers_qs.filter(created_at__gte=month_start).count()
+        prev_active_emps = active_employers_qs.filter(created_at__gte=prev_month_start, created_at__lt=month_start).count()
+        active_emps_change = _pct_change(curr_active_emps, prev_active_emps, active_employers_count)
+
+        curr_admins = admins_base.filter(created_at__gte=month_start).count()
+        prev_admins = admins_base.filter(created_at__gte=prev_month_start, created_at__lt=month_start).count()
+        admins_change = _pct_change(curr_admins, prev_admins, total_admins_count)
+
         emp_verif_rate = f"{round((verified_employers_count / total_employers_count * 100), 1)}%" if total_employers_count > 0 else "0%"
 
         curr_cands = cand_base.filter(user__created_at__gte=month_start).count()
         prev_cands = cand_base.filter(user__created_at__gte=prev_month_start, user__created_at__lt=month_start).count()
         cands_change = _pct_change(curr_cands, prev_cands, total_candidates_count)
         metrics = {
+            "total_admins": {
+                "value": total_admins_count,
+                "label": "Total admins",
+                "change": admins_change,
+                "pct_change": admins_change,
+                "trend": "up" if curr_admins >= prev_admins else "down",
+                "subtitle": f"{active_admins_count} active"
+            },
             "active_jobs": {
                 "value": live_jobs_count,
                 "label": "Active jobs",
@@ -4547,6 +4570,16 @@ class AdminAnalyticsView(APIView):
                 "change": apps_change,
                 "trend": "up" if curr_apps >= prev_apps else "down",
                 "subtitle": f"{total_apps_count} submitted across all roles"
+            },
+            "active_employers": {
+                "value": active_employers_count,
+                "label": "Active employers",
+                "change": active_emps_change,
+                "pct_change": active_emps_change,
+                "trend": "up" if curr_active_emps >= prev_active_emps else "down",
+                "subtitle": f"{sa_employers_count} by Super Admin · {admin_employers_count} by Admin",
+                "super_admin_count": sa_employers_count,
+                "admin_count": admin_employers_count
             },
             "verified_employers": {
                 "value": verified_employers_count,

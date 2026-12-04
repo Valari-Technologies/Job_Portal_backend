@@ -4193,6 +4193,27 @@ class RecruiterApplicationScheduleInterviewView(APIView):
         if not parsed_time:
             parsed_time = dt_time(10, 0, 0)
 
+        if Interview.objects.filter(
+            application=app,
+            status__in=[Interview.Status.SCHEDULED, Interview.Status.RESCHEDULED],
+        ).exists():
+            return Response(
+                {"detail": "An active interview is already scheduled for this application. Please reschedule or cancel it instead."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if app.candidate and app.job and Interview.objects.filter(
+            application__candidate=app.candidate,
+            job__hr=app.job.hr,
+            scheduled_date=scheduled_date,
+            scheduled_time=parsed_time,
+            status__in=[Interview.Status.SCHEDULED, Interview.Status.RESCHEDULED],
+        ).exists():
+            return Response(
+                {"detail": "This candidate already has another interview scheduled at the same date and time."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         with transaction.atomic():
             interview = Interview.objects.create(
                 application=app,
@@ -4232,7 +4253,24 @@ class RecruiterApplicationScheduleInterviewView(APIView):
         return Response({
             "message": "Interview scheduled successfully.",
             "interview_id": interview.id,
-            "status": "INTERVIEW"
+            "status": "INTERVIEW",
+            "interview": {
+                "id": str(interview.id),
+                "application_id": str(app.id),
+                "scheduled_by": {
+                    "full_name": request.user.get_full_name() or request.user.username
+                },
+                "interview_type": interview.interview_type,
+                "scheduled_date": str(interview.scheduled_date),
+                "scheduled_time": parsed_time.strftime("%I:%M %p"),
+                "location": interview.location or "",
+                "meeting_link": interview.meeting_link or "",
+                "phone_number": interview.phone_number or "",
+                "notes": interview.notes or "",
+                "status": interview.status,
+                "result": interview.result,
+                "created_at": interview.created_at.isoformat() if interview.created_at else "",
+            }
         }, status=status.HTTP_201_CREATED)
 
 
@@ -4247,7 +4285,9 @@ class RecruiterInterviewListView(APIView):
         if user.role != 'HR' or not hasattr(user, 'hr_profile') or not user.hr_profile:
             return Response([], status=status.HTTP_200_OK)
 
-        interviews = Interview.objects.filter(job__hr=user.hr_profile).select_related(
+        interviews = Interview.objects.filter(job__hr=user.hr_profile).exclude(
+            status=Interview.Status.CANCELLED
+        ).select_related(
             'application', 'application__candidate', 'application__candidate__user', 'job'
         ).order_by('-scheduled_date', '-scheduled_time')
 

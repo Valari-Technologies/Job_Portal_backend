@@ -5762,11 +5762,19 @@ class RecruiterPlanSubscriptionView(APIView):
         commerce['plan'] = updated_plan_data
 
         if not selected_plan['is_free']:
-            commerce['last_payment_method'] = {
-                'type': payment_method,
-                'last4': '4242',
-                'expiry': (now + timedelta(days=730)).strftime('%m/%y')
+            method_labels = {
+                'UPI': 'UPI Payment',
+                'CARD': 'Credit / Debit Card',
+                'NET_BANKING': 'Net Banking',
             }
+            normalized_method = payment_method if payment_method in method_labels else 'UPI'
+            commerce['last_payment_method'] = {
+                'type': normalized_method,
+                'label': method_labels[normalized_method],
+                'used_at': now.strftime('%b %d, %Y')
+            }
+        else:
+            commerce['last_payment_method'] = None
 
         # Record Transaction
         existing_txns = commerce.get('transactions', [])

@@ -7,6 +7,8 @@ from .views import (
     HRRegisterView,
     AdminCreateUserView,
     AdminListView,
+    AdminEmailChangeRequestView,
+    SuperAdminUpdateAdminEmailView,
     GoogleLoginView,
     CustomTokenObtainPairView,
     UserProfileView,
@@ -177,6 +179,16 @@ urlpatterns = [
         'admin/employers/<int:user_id>/',
         AdminUpdateEmployerDetailView.as_view(),
         name='admin_employer_detail_update'
+    ),
+    path(
+        'admin/request-email-change/',
+        AdminEmailChangeRequestView.as_view(),
+        name='admin_request_email_change'
+    ),
+    path(
+        'super-admin/admins/<int:user_id>/email/',
+        SuperAdminUpdateAdminEmailView.as_view(),
+        name='super_admin_update_admin_email'
     ),
     path(
         'locations/',

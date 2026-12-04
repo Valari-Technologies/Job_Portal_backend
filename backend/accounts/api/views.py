@@ -242,6 +242,184 @@ class AdminListView(generics.ListAPIView):
         return queryset
 
 
+class AdminEmailChangeRequestView(APIView):
+    """
+    Allows an authenticated Admin to request a login email change from Super Admin.
+    Creates a live notification for all active Super Admins linking directly to the Admin's record.
+    """
+    permission_classes = (permissions.IsAuthenticated, IsAdminRole)
+
+    def post(self, request):
+        from django.core.validators import validate_email as django_validate_email
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        new_email = str(request.data.get('new_email') or '').strip().lower()
+        reason = str(request.data.get('reason') or '').strip()
+
+        if not new_email:
+            return Response({"new_email": ["New email address is required."]}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            django_validate_email(new_email)
+        except DjangoValidationError:
+            return Response({"new_email": ["Enter a valid email address."]}, status=status.HTTP_400_BAD_REQUEST)
+
+        if new_email == (request.user.email or '').lower():
+            return Response({"new_email": ["New email must be different from your current email."]}, status=status.HTTP_400_BAD_REQUEST)
+
+        if User.objects.filter(email__iexact=new_email).exists():
+            return Response({"new_email": ["An account with this email address already exists."]}, status=status.HTTP_400_BAD_REQUEST)
+
+        admin_name = request.user.get_full_name() or request.user.username or request.user.email
+        msg = f"{admin_name} ({request.user.email}) requested to change their login email to {new_email}."
+        if reason:
+            msg += f" Reason: {reason}"
+
+        super_admins = User.objects.filter(
+            role=User.Role.SUPER_ADMIN
+        ).exclude(status=User.Status.DELETED)
+
+        notifs = [
+            Notification(
+                user=sa,
+                notification_type="ADMIN_EMAIL_CHANGE_REQUEST",
+                title=f"Admin Email Change Request: {admin_name}",
+                message=msg,
+                reference_type="admin",
+                reference_id=request.user.id,
+            )
+            for sa in super_admins
+        ]
+        if notifs:
+            Notification.objects.bulk_create(notifs)
+
+        try:
+            AuditEvent.objects.create(
+                actor=request.user,
+                actor_email=request.user.email,
+                action="REQUEST_ADMIN_EMAIL_CHANGE",
+                target_type="ADMIN",
+                target_id=str(request.user.id),
+                target_repr=admin_name,
+                description=msg,
+                outcome=AuditEvent.Outcome.SUCCESS
+            )
+        except Exception:
+            pass
+
+        return Response({
+            "message": "Email change request sent to Super Admin.",
+            "requested_email": new_email
+        }, status=status.HTTP_200_OK)
+
+
+class SuperAdminUpdateAdminEmailView(APIView):
+    """
+    Allows Super Admin to update an Admin's login email, sync AdminProfile,
+    log an audit event, and send a confirmation email with the Admin Login link.
+    """
+    permission_classes = (permissions.IsAuthenticated, IsSuperAdminRole)
+
+    def patch(self, request, user_id):
+        from django.core.validators import validate_email as django_validate_email
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from accounts.models import AdminProfile
+
+        new_email = str(request.data.get('email') or '').strip().lower()
+        if not new_email:
+            return Response({"email": ["Email address is required."]}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            django_validate_email(new_email)
+        except DjangoValidationError:
+            return Response({"email": ["Enter a valid email address."]}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            target_user = User.objects.filter(role=User.Role.ADMIN).exclude(status=User.Status.DELETED).get(pk=user_id)
+        except User.DoesNotExist:
+            return Response({"detail": "Admin account not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        if User.objects.filter(email__iexact=new_email).exclude(pk=target_user.pk).exists():
+            return Response({"email": ["An account with this email address already exists."]}, status=status.HTTP_400_BAD_REQUEST)
+
+        old_email = target_user.email
+        if old_email.lower() == new_email:
+            return Response({
+                "message": "Email is unchanged.",
+                "email": target_user.email,
+                "email_sent": False
+            }, status=status.HTTP_200_OK)
+
+        with transaction.atomic():
+            target_user.email = new_email
+            target_user.save(update_fields=['email', 'updated_at'])
+            AdminProfile.objects.filter(user=target_user).update(email=new_email)
+
+        admin_name = target_user.get_full_name() or target_user.username or new_email
+        try:
+            Notification.objects.create(
+                user=target_user,
+                notification_type="ADMIN_EMAIL_UPDATED",
+                title="Login Email Updated",
+                message=f"Your login email was updated from {old_email} to {new_email} by Super Admin. Please use {new_email} with your existing password on your next login.",
+                reference_type="admin",
+                reference_id=target_user.id,
+            )
+        except Exception:
+            pass
+
+        try:
+            AuditEvent.objects.create(
+                actor=request.user,
+                actor_email=request.user.email,
+                action="UPDATE_ADMIN_EMAIL",
+                target_type="ADMIN",
+                target_id=str(target_user.id),
+                target_repr=admin_name,
+                description=f"Super Admin {request.user.email} updated Admin email from {old_email} to {new_email}",
+                outcome=AuditEvent.Outcome.SUCCESS
+            )
+        except Exception:
+            pass
+
+        frontend_origin = (
+            request.META.get('HTTP_ORIGIN')
+            or getattr(settings, 'FRONTEND_URL', None)
+            or 'http://localhost:5173'
+        )
+        login_link = f"{frontend_origin.rstrip('/')}/admin"
+        email_sent = False
+        try:
+            send_mail(
+                subject="TN Jobz - Your Admin Login Email Has Been Updated",
+                message=(
+                    f"Hello {admin_name},\n\n"
+                    f"Your Admin login email has been updated by the Super Admin.\n\n"
+                    f"Previous Email: {old_email}\n"
+                    f"New Login Email: {new_email}\n\n"
+                    f"Please use your new email ({new_email}) along with your existing password to log in:\n"
+                    f"{login_link}\n"
+                ),
+                from_email=None,
+                recipient_list=[new_email],
+                fail_silently=True,
+            )
+            email_sent = True
+        except Exception:
+            pass
+
+        print("\n==================================================")
+        print(f"[ADMIN EMAIL UPDATED] Recipient: {new_email}")
+        print(f"[ADMIN LOGIN LINK]: {login_link}")
+        print("==================================================\n")
+
+        return Response({
+            "message": f"Admin email updated to {new_email}." + (" Confirmation email sent." if email_sent else ""),
+            "email": target_user.email,
+            "email_sent": email_sent,
+        }, status=status.HTTP_200_OK)
+
+
 class GoogleLoginView(APIView):
     """
     API endpoint for Google OAuth authentication.

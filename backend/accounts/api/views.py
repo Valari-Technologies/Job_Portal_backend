@@ -165,40 +165,47 @@ class AdminCreateUserView(generics.CreateAPIView):
             or 'http://localhost:5173'
         ).rstrip('/')
 
-        if target_role == User.Role.HR and new_user and new_user.email:
+        if target_role in (User.Role.HR, User.Role.ADMIN) and new_user and new_user.email:
             from django.utils.html import escape
 
-            hr_name = new_user.get_full_name() or new_user.username or new_user.email
-            hr_login_link = f"{frontend_origin}/login"
-            forgot_password_link = f"{frontend_origin}/forgot-password"
+            is_admin_role = (target_role == User.Role.ADMIN)
+            role_label = "Admin" if is_admin_role else "HR (Recruiter)"
+            login_page_label = "Admin Login Page" if is_admin_role else "HR Login Page"
+            account_name = new_user.get_full_name() or new_user.username or new_user.email
+            login_link = f"{frontend_origin}/admin" if is_admin_role else f"{frontend_origin}/login"
+            forgot_password_link = (
+                f"{frontend_origin}/forgot-password?portal=admin"
+                if is_admin_role
+                else f"{frontend_origin}/forgot-password"
+            )
             plain_message = (
-                f"Welcome to TN Jobz, {hr_name}!\n\n"
-                f"Your HR (Recruiter) account has been created by the Admin.\n\n"
+                f"Welcome to TN Jobz, {account_name}!\n\n"
+                f"Your {role_label} account has been created.\n\n"
                 f"Login Credentials:\n"
                 f"Email: {new_user.email}\n"
                 f"Password: {created_password}\n"
-                f"HR Login Page: {hr_login_link}\n\n"
+                f"{login_page_label}: {login_link}\n\n"
                 f"YOU CAN CHANGE THE PASSWORD USING FORGOT PASSWORD\n"
-                f"Click 'Forgot password?' on the HR Login Page (or visit {forgot_password_link}) "
-                f"to update the password created by the Admin.\n"
+                f"Click 'Forgot password?' on the {login_page_label} (or visit {forgot_password_link}) "
+                f"to update the password created by the Super Admin.\n"
             )
             html_message = (
                 f"<div style=\"font-family: Arial, sans-serif; color: #0f172a; line-height: 1.6; max-width: 600px;\">"
                 f"<h2 style=\"color: #3B00FF; margin-bottom: 8px;\">Welcome to TN Jobz!</h2>"
-                f"<p>Hello <strong>{escape(hr_name)}</strong>,</p>"
-                f"<p>Your HR (Recruiter) account has been created on <strong>TN Jobz</strong>. "
+                f"<p>Hello <strong>{escape(account_name)}</strong>,</p>"
+                f"<p>Your <strong>{escape(role_label)}</strong> account has been created on <strong>TN Jobz</strong>. "
                 f"You can log in using the credentials below:</p>"
                 f"<div style=\"background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px 18px; margin: 16px 0;\">"
                 f"<p style=\"margin: 4px 0;\"><strong>Email:</strong> {escape(new_user.email)}</p>"
                 f"<p style=\"margin: 4px 0;\"><strong>Password:</strong> {escape(str(created_password))}</p>"
-                f"<p style=\"margin: 8px 0 4px;\"><strong>HR Login Page:</strong> "
-                f"<a href=\"{escape(hr_login_link)}\" style=\"color: #3B00FF; font-weight: bold;\">{escape(hr_login_link)}</a></p>"
+                f"<p style=\"margin: 8px 0 4px;\"><strong>{escape(login_page_label)}:</strong> "
+                f"<a href=\"{escape(login_link)}\" style=\"color: #3B00FF; font-weight: bold;\">{escape(login_link)}</a></p>"
                 f"</div>"
                 f"<p style=\"margin: 16px 0; padding: 12px 14px; background: #fef3c7; border: 1px solid #f59e0b; border-radius: 8px; color: #92400e;\">"
                 f"<strong>YOU CAN CHANGE THE PASSWORD USING FORGOT PASSWORD</strong>"
                 f"</p>"
                 f"<p style=\"font-size: 13px; color: #475569;\">"
-                f"On the HR Login Page, click <strong>Forgot password?</strong> "
+                f"On the {escape(login_page_label)}, click <strong>Forgot password?</strong> "
                 f"(<a href=\"{escape(forgot_password_link)}\" style=\"color: #3B00FF;\">{escape(forgot_password_link)}</a>) "
                 f"to replace the initial password with your own new password."
                 f"</p>"
@@ -207,16 +214,16 @@ class AdminCreateUserView(generics.CreateAPIView):
             from .email_utils import send_platform_email
             setup_email_sent, email_err = send_platform_email(
                 to_email=new_user.email,
-                subject="Welcome to TN Jobz — Your HR Account Credentials",
+                subject=f"Welcome to TN Jobz — Your {role_label} Account Credentials",
                 message=plain_message,
                 html_message=html_message,
             )
             if email_err:
-                print(f"[HR WELCOME EMAIL ERROR] Failed sending to {new_user.email}: {email_err}")
+                print(f"[{target_role} WELCOME EMAIL ERROR] Failed sending to {new_user.email}: {email_err}")
 
             print("\n==================================================")
-            print(f"[HR WELCOME EMAIL] Recipient: {new_user.email} | Sent: {setup_email_sent}")
-            print(f"[HR LOGIN LINK]: {hr_login_link}")
+            print(f"[{target_role} WELCOME EMAIL] Recipient: {new_user.email} | Sent: {setup_email_sent}")
+            print(f"[{target_role} LOGIN LINK]: {login_link}")
             print("==================================================\n")
         elif send_invite and new_user and new_user.email:
             uid = urlsafe_base64_encode(force_bytes(new_user.pk))
@@ -835,7 +842,8 @@ class PasswordResetRequestView(APIView):
                     or getattr(settings, 'FRONTEND_URL', None)
                     or 'http://localhost:5173'
                 ).rstrip('/')
-                reset_link = f"{frontend_origin}/reset-password/{uid}/{token}"
+                portal_suffix = "?portal=admin" if user.role in (User.Role.ADMIN, User.Role.SUPER_ADMIN) else ""
+                reset_link = f"{frontend_origin}/reset-password/{uid}/{token}{portal_suffix}"
                 display_name = user.get_full_name() or user.username or user.email
 
                 from .email_utils import send_platform_email
@@ -4770,9 +4778,9 @@ class RecruiterJobListView(APIView):
         )
 
         # 11. Location Hierarchy & JobLocation (ERD Section 6 & 4)
-        # Attach existing active Catalog locations when present; if HR typed a custom
-        # location not in the catalog, create it with is_active=False so it attaches to
-        # this job without polluting Super Admin's active Catalog -> Locations list.
+        # Attach existing Catalog locations when present (activating if previously inactive);
+        # if HR typed a new location not in the catalog, create it with is_active=True so it
+        # stores in Super Admin's live Catalog -> Locations list with accurate hierarchy.
         state_str = (data.get('state') or 'Tamil Nadu').strip()
         district_str = (data.get('district') or '').strip()
         city_str = (data.get('city') or '').strip()
@@ -4782,20 +4790,24 @@ class RecruiterJobListView(APIView):
             if not name_val:
                 return None
             existing = Location.objects.filter(
-                name__iexact=name_val, location_type=loc_type, is_active=True
-            ).first()
-            if existing:
-                return existing
-            inactive_existing = Location.objects.filter(
                 name__iexact=name_val, location_type=loc_type, parent=parent_obj
             ).first()
-            if inactive_existing:
-                return inactive_existing
+            if existing:
+                if not existing.is_active:
+                    existing.is_active = True
+                    existing.save(update_fields=['is_active'])
+                return existing
+            if parent_obj is None:
+                top_existing = Location.objects.filter(
+                    name__iexact=name_val, location_type=loc_type, is_active=True
+                ).first()
+                if top_existing:
+                    return top_existing
             return Location.objects.create(
                 name=name_val,
                 location_type=loc_type,
                 parent=parent_obj,
-                is_active=False,
+                is_active=True,
             )
 
         state_loc = _resolve_job_loc(state_str, Location.LocationType.STATE, None)

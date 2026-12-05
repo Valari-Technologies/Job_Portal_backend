@@ -194,6 +194,8 @@ EMAIL_USE_TLS = config('EMAIL_USE_TLS', default=True, cast=_parse_debug)
 EMAIL_HOST_USER = config('EMAIL_HOST_USER', default='')
 EMAIL_HOST_PASSWORD = config('EMAIL_HOST_PASSWORD', default='')
 EMAIL_TIMEOUT = config('EMAIL_TIMEOUT', default=15, cast=int)
+EMAIL_WEBHOOK_URL = config('EMAIL_WEBHOOK_URL', default='')
+EMAIL_WEBHOOK_SECRET = config('EMAIL_WEBHOOK_SECRET', default='')
 DEFAULT_FROM_EMAIL = config('DEFAULT_FROM_EMAIL', default=EMAIL_HOST_USER or 'noreply@tnjobz.com')
 EMAIL_BACKEND = config(
     'EMAIL_BACKEND',

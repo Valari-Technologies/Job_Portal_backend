@@ -204,21 +204,15 @@ class AdminCreateUserView(generics.CreateAPIView):
                 f"</p>"
                 f"</div>"
             )
-            try:
-                send_mail(
-                    subject="Welcome to TN Jobz — Your HR Account Credentials",
-                    message=plain_message,
-                    from_email=None,
-                    recipient_list=[new_user.email],
-                    html_message=html_message,
-                    fail_silently=False,
-                )
-                is_smtp = 'smtp' in str(getattr(settings, 'EMAIL_BACKEND', '')).lower()
-                setup_email_sent = is_smtp
-                if not is_smtp:
-                    print(f"[HR WELCOME EMAIL WARNING] EMAIL_BACKEND is {settings.EMAIL_BACKEND}; set EMAIL_HOST_USER and EMAIL_HOST_PASSWORD in environment variables to deliver real Gmail.")
-            except Exception as exc:
-                print(f"[HR WELCOME EMAIL ERROR] Failed sending to {new_user.email}: {exc}")
+            from .email_utils import send_platform_email
+            setup_email_sent, email_err = send_platform_email(
+                to_email=new_user.email,
+                subject="Welcome to TN Jobz — Your HR Account Credentials",
+                message=plain_message,
+                html_message=html_message,
+            )
+            if email_err:
+                print(f"[HR WELCOME EMAIL ERROR] Failed sending to {new_user.email}: {email_err}")
 
             print("\n==================================================")
             print(f"[HR WELCOME EMAIL] Recipient: {new_user.email} | Sent: {setup_email_sent}")
@@ -844,22 +838,19 @@ class PasswordResetRequestView(APIView):
                 reset_link = f"{frontend_origin}/reset-password/{uid}/{token}"
                 display_name = user.get_full_name() or user.username or user.email
 
-                # Try sending email, log any SMTP error in console
-                try:
-                    send_mail(
-                        subject="TN Jobz - Reset Your Password",
-                        message=(
-                            f"Hello {display_name},\n\n"
-                            f"Please use the link below to reset your TN Jobz password:\n"
-                            f"{reset_link}\n\n"
-                            f"This link is valid for 24 hours."
-                        ),
-                        from_email=None,
-                        recipient_list=[user.email],
-                        fail_silently=False
-                    )
-                except Exception as exc:
-                    print(f"[PASSWORD RESET EMAIL ERROR] Failed sending to {user.email}: {exc}")
+                from .email_utils import send_platform_email
+                _reset_sent, reset_err = send_platform_email(
+                    to_email=user.email,
+                    subject="TN Jobz - Reset Your Password",
+                    message=(
+                        f"Hello {display_name},\n\n"
+                        f"Please use the link below to reset your TN Jobz password:\n"
+                        f"{reset_link}\n\n"
+                        f"This link is valid for 24 hours."
+                    ),
+                )
+                if reset_err:
+                    print(f"[PASSWORD RESET EMAIL ERROR] Failed sending to {user.email}: {reset_err}")
 
                 # Terminal log for local development convenience
                 print("\n==================================================")

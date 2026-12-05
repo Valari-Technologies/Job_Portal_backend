@@ -4670,11 +4670,12 @@ class RecruiterJobListView(APIView):
             return Response({"detail": "HR profile required"}, status=status.HTTP_403_FORBIDDEN)
 
         hr_profile = user.hr_profile
-        credit_err, credit_state = _validate_recruiter_posting_credits(hr_profile)
-        if credit_err is not None:
-            return credit_err
-
         data = request.data or {}
+        is_draft_request = str(data.get('status') or '').strip().upper() == 'DRAFT'
+        if not is_draft_request:
+            credit_err, credit_state = _validate_recruiter_posting_credits(hr_profile)
+            if credit_err is not None:
+                return credit_err
 
         title = data.get('title', '').strip() or 'Software Developer'
         desc = data.get('description', '').strip() or f'{title} role at {hr_profile.company_name}'
@@ -4754,8 +4755,10 @@ class RecruiterJobListView(APIView):
             except Exception:
                 pass
 
-        # 10. Status: if employer is TRUSTED, auto-publish directly to ACTIVE
-        if hr_profile.trust_level in ['TRUSTED', 'HIGH']:
+        # 10. Status: DRAFT when saved as draft; otherwise ACTIVE for TRUSTED/HIGH or PENDING_REVIEW
+        if is_draft_request:
+            initial_status = Job.Status.DRAFT
+        elif hr_profile.trust_level in ['TRUSTED', 'HIGH']:
             initial_status = Job.Status.ACTIVE
         else:
             initial_status = Job.Status.PENDING_REVIEW

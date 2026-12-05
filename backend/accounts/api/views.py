@@ -156,18 +156,75 @@ class AdminCreateUserView(generics.CreateAPIView):
 
         self.perform_create(serializer)
         new_user = serializer.instance
+        created_password = request.data.get('password', '')
         send_invite = bool(request.data.get('send_invite'))
         setup_email_sent = False
+        frontend_origin = (
+            request.META.get('HTTP_ORIGIN')
+            or getattr(settings, 'FRONTEND_URL', None)
+            or 'http://localhost:5173'
+        ).rstrip('/')
 
-        if send_invite and new_user and new_user.email:
+        if target_role == User.Role.HR and new_user and new_user.email:
+            from django.utils.html import escape
+
+            hr_name = new_user.get_full_name() or new_user.username or new_user.email
+            hr_login_link = f"{frontend_origin}/login"
+            forgot_password_link = f"{frontend_origin}/forgot-password"
+            plain_message = (
+                f"Welcome to TN Jobz, {hr_name}!\n\n"
+                f"Your HR (Recruiter) account has been created by the Admin.\n\n"
+                f"Login Credentials:\n"
+                f"Email: {new_user.email}\n"
+                f"Password: {created_password}\n"
+                f"HR Login Page: {hr_login_link}\n\n"
+                f"YOU CAN CHANGE THE PASSWORD USING FORGOT PASSWORD\n"
+                f"Click 'Forgot password?' on the HR Login Page (or visit {forgot_password_link}) "
+                f"to update the password created by the Admin.\n"
+            )
+            html_message = (
+                f"<div style=\"font-family: Arial, sans-serif; color: #0f172a; line-height: 1.6; max-width: 600px;\">"
+                f"<h2 style=\"color: #3B00FF; margin-bottom: 8px;\">Welcome to TN Jobz!</h2>"
+                f"<p>Hello <strong>{escape(hr_name)}</strong>,</p>"
+                f"<p>Your HR (Recruiter) account has been created on <strong>TN Jobz</strong>. "
+                f"You can log in using the credentials below:</p>"
+                f"<div style=\"background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px 18px; margin: 16px 0;\">"
+                f"<p style=\"margin: 4px 0;\"><strong>Email:</strong> {escape(new_user.email)}</p>"
+                f"<p style=\"margin: 4px 0;\"><strong>Password:</strong> {escape(str(created_password))}</p>"
+                f"<p style=\"margin: 8px 0 4px;\"><strong>HR Login Page:</strong> "
+                f"<a href=\"{escape(hr_login_link)}\" style=\"color: #3B00FF; font-weight: bold;\">{escape(hr_login_link)}</a></p>"
+                f"</div>"
+                f"<p style=\"margin: 16px 0; padding: 12px 14px; background: #fef3c7; border: 1px solid #f59e0b; border-radius: 8px; color: #92400e;\">"
+                f"<strong>YOU CAN CHANGE THE PASSWORD USING FORGOT PASSWORD</strong>"
+                f"</p>"
+                f"<p style=\"font-size: 13px; color: #475569;\">"
+                f"On the HR Login Page, click <strong>Forgot password?</strong> "
+                f"(<a href=\"{escape(forgot_password_link)}\" style=\"color: #3B00FF;\">{escape(forgot_password_link)}</a>) "
+                f"to replace the initial password with your own new password."
+                f"</p>"
+                f"</div>"
+            )
+            try:
+                send_mail(
+                    subject="Welcome to TN Jobz — Your HR Account Credentials",
+                    message=plain_message,
+                    from_email=None,
+                    recipient_list=[new_user.email],
+                    html_message=html_message,
+                    fail_silently=False,
+                )
+                setup_email_sent = True
+            except Exception as exc:
+                print(f"[HR WELCOME EMAIL ERROR] Failed sending to {new_user.email}: {exc}")
+
+            print("\n==================================================")
+            print(f"[HR WELCOME EMAIL] Recipient: {new_user.email} | Sent: {setup_email_sent}")
+            print(f"[HR LOGIN LINK]: {hr_login_link}")
+            print("==================================================\n")
+        elif send_invite and new_user and new_user.email:
             uid = urlsafe_base64_encode(force_bytes(new_user.pk))
             token = default_token_generator.make_token(new_user)
-            frontend_origin = (
-                request.META.get('HTTP_ORIGIN')
-                or getattr(settings, 'FRONTEND_URL', None)
-                or 'http://localhost:5173'
-            )
-            setup_link = f"{frontend_origin.rstrip('/')}/reset-password/{uid}/{token}"
+            setup_link = f"{frontend_origin}/reset-password/{uid}/{token}"
             try:
                 send_mail(
                     subject="TN Jobz - Set Up Your Account Password",
@@ -776,19 +833,30 @@ class PasswordResetRequestView(APIView):
             if user and user.is_active and user.status == User.Status.ACTIVE:
                 uid = urlsafe_base64_encode(force_bytes(user.pk))
                 token = default_token_generator.make_token(user)
-                reset_link = f"http://localhost:5173/reset-password/{uid}/{token}"
+                frontend_origin = (
+                    request.META.get('HTTP_ORIGIN')
+                    or getattr(settings, 'FRONTEND_URL', None)
+                    or 'http://localhost:5173'
+                ).rstrip('/')
+                reset_link = f"{frontend_origin}/reset-password/{uid}/{token}"
+                display_name = user.get_full_name() or user.username or user.email
 
-                # Try sending email, catch silently or log if SMTP is unconfigured in development
+                # Try sending email, log any SMTP error in console
                 try:
                     send_mail(
-                        subject="State Jobz / TN Jobz Password Reset",
-                        message=f"Hello {user.username},\n\nPlease use the link below to reset your password:\n{reset_link}\n\nThis link is valid for 24 hours.",
+                        subject="TN Jobz - Reset Your Password",
+                        message=(
+                            f"Hello {display_name},\n\n"
+                            f"Please use the link below to reset your TN Jobz password:\n"
+                            f"{reset_link}\n\n"
+                            f"This link is valid for 24 hours."
+                        ),
                         from_email=None,
                         recipient_list=[user.email],
-                        fail_silently=True
+                        fail_silently=False
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[PASSWORD RESET EMAIL ERROR] Failed sending to {user.email}: {exc}")
 
                 # Terminal log for local development convenience
                 print("\n==================================================")

@@ -571,6 +571,27 @@ class CandidateRegisterSerializer(serializers.ModelSerializer):
         }
 
 
+def release_deleted_user_identity(user):
+    """Archive email, username, and phone_number of a DELETED user so those identifiers can be reused."""
+    if not user or user.status != User.Status.DELETED:
+        return
+    import time
+    ts = int(time.time())
+    prefix = f"deleted_{user.id}_{ts}_"
+    update_fields = []
+    if user.email and not str(user.email).startswith("deleted_"):
+        user.email = f"{prefix}{user.email}"[:254]
+        update_fields.append('email')
+    if user.username and not str(user.username).startswith("deleted_"):
+        user.username = f"{prefix}{user.username}"[:150]
+        update_fields.append('username')
+    if user.phone_number:
+        user.phone_number = None
+        update_fields.append('phone_number')
+    if update_fields:
+        user.save(update_fields=update_fields)
+
+
 class AdminCreateUserSerializer(serializers.ModelSerializer):
     """
     Serializer used by Super Admin to create ADMIN or HR accounts.
@@ -660,12 +681,25 @@ class AdminCreateUserSerializer(serializers.ModelSerializer):
                 data['email'] = data['account_email']
             if not data.get('account_email') and data.get('email'):
                 data['account_email'] = data['email']
+
+            raw_email = (data.get('email') or '').strip().lower()
+            if raw_email:
+                for deleted_user in User.objects.filter(email__iexact=raw_email, status=User.Status.DELETED):
+                    release_deleted_user_identity(deleted_user)
+
+            raw_phone = (data.get('phone_number') or data.get('mobile_number') or '').strip()
+            if raw_phone:
+                for deleted_user in User.objects.filter(phone_number=raw_phone, status=User.Status.DELETED):
+                    release_deleted_user_identity(deleted_user)
         return super().to_internal_value(data)
 
     def validate_email(self, value):
         email = value.lower().strip()
-        if User.objects.filter(email__iexact=email).exists():
-            raise serializers.ValidationError("An account with this email address already exists. Please choose a different account email.")
+        existing = User.objects.exclude(status=User.Status.DELETED).filter(email__iexact=email).first()
+        if existing:
+            raise serializers.ValidationError(
+                f"An account ({existing.role}) with this email address already exists. Please choose a different account email."
+            )
         return email
 
     def validate_role(self, value):
@@ -685,7 +719,7 @@ class AdminCreateUserSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({"confirmPassword": "Passwords do not match."})
 
         phone = (attrs.get('phone_number') or attrs.get('mobile_number') or '').strip()
-        if phone and User.objects.filter(phone_number=phone).exists():
+        if phone and User.objects.exclude(status=User.Status.DELETED).filter(phone_number=phone).exists():
             raise serializers.ValidationError({"phone_number": "An account with this mobile number already exists. Please use a different mobile number."})
 
         if not send_invite:

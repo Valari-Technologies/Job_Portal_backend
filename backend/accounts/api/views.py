@@ -213,7 +213,10 @@ class AdminCreateUserView(generics.CreateAPIView):
                     html_message=html_message,
                     fail_silently=False,
                 )
-                setup_email_sent = True
+                is_smtp = 'smtp' in str(getattr(settings, 'EMAIL_BACKEND', '')).lower()
+                setup_email_sent = is_smtp
+                if not is_smtp:
+                    print(f"[HR WELCOME EMAIL WARNING] EMAIL_BACKEND is {settings.EMAIL_BACKEND}; set EMAIL_HOST_USER and EMAIL_HOST_PASSWORD in environment variables to deliver real Gmail.")
             except Exception as exc:
                 print(f"[HR WELCOME EMAIL ERROR] Failed sending to {new_user.email}: {exc}")
 
@@ -1216,7 +1219,9 @@ class AdminUpdateEmployerDetailView(APIView):
         target_repr = f"{target_user.email} (HR/Employer)"
         target_user.status = User.Status.DELETED
         target_user.is_active = False
-        target_user.save()
+        target_user.save(update_fields=['status', 'is_active'])
+        from .serializers import release_deleted_user_identity
+        release_deleted_user_identity(target_user)
 
         log_audit_event(
             actor=request.user,
@@ -1464,7 +1469,9 @@ class AdminDeleteCandidateView(APIView):
         target_repr = f"{target_user.email} ({target_user.role})"
         target_user.status = User.Status.DELETED
         target_user.is_active = False
-        target_user.save()
+        target_user.save(update_fields=['status', 'is_active'])
+        from .serializers import release_deleted_user_identity
+        release_deleted_user_identity(target_user)
 
         log_audit_event(
             actor=request.user,

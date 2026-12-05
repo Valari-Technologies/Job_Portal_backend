@@ -3076,6 +3076,12 @@ class CandidateProfileDetailView(APIView):
             missing_sections.append({"id": "skills", "label": "Add Skills & Tech Stack", "sectionKey": "skills"})
         if len(formatted_education) == 0:
             missing_sections.append({"id": "education", "label": "Add Education", "sectionKey": "education"})
+        has_valid_cert = any(
+            isinstance(c, dict) and str(c.get('name') or c.get('title') or '').strip()
+            for c in certifications
+        )
+        if not has_valid_cert:
+            missing_sections.append({"id": "certifications", "label": "Add Certifications", "sectionKey": "certifications"})
         if len(resumes) == 0:
             missing_sections.append({"id": "resume", "label": "Upload Resume", "sectionKey": "resume"})
         if not avatar_url:

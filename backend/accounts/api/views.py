@@ -3988,14 +3988,10 @@ class PublicCompanyListView(APIView):
             user__is_active=True
         ).exclude(company_name='').exclude(company_name__isnull=True).select_related('user')
 
+        from .serializers import resolve_user_photo, _normalize_photo_url
         data = []
         for hr in profiles:
-            logo = hr.company_logo
-            if not logo and hr.user and getattr(hr.user, 'profile_picture', None):
-                try:
-                    logo = hr.user.profile_picture.url
-                except Exception:
-                    pass
+            logo = resolve_user_photo(getattr(hr, 'user', None), request) or _normalize_photo_url(hr.company_logo, request)
 
             data.append({
                 "id": hr.id,

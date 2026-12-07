@@ -2173,7 +2173,7 @@ class JobReviewQueueSerializer(serializers.ModelSerializer):
             'employer_id': hr.id,
             'user_id': hr.user.id,
             'company_name': hr.company_name or f"Company #{hr.id}",
-            'company_logo': hr.company_logo,
+            'company_logo': resolve_user_photo(getattr(hr, 'user', None), self.context.get('request')) or hr.company_logo,
             'contact_name': f"{hr.user.first_name} {hr.user.last_name}".strip() or hr.user.username,
             'email': hr.user.email,
             'verification_status': hr.verification_status,
@@ -2478,29 +2478,15 @@ class CandidateJobSerializer(serializers.ModelSerializer):
     def get_company_logo(self, obj):
         if not obj.hr:
             return None
+        req = self.context.get('request') if hasattr(self, 'context') else None
+        if hasattr(obj.hr, 'user') and obj.hr.user:
+            resolved_user_logo = resolve_user_photo(obj.hr.user, req)
+            if resolved_user_logo:
+                return resolved_user_logo
         logo = getattr(obj.hr, 'company_logo', None)
-        if not logo and hasattr(obj.hr, 'user') and obj.hr.user:
-            logo = getattr(obj.hr.user, 'profile_picture', None) or getattr(obj.hr.user, 'profile_photo', None)
         if not logo:
             return None
-        resolved = None
-        if hasattr(logo, 'url'):
-            try:
-                resolved = logo.url
-            except Exception:
-                resolved = None
-        elif isinstance(logo, str) and logo.strip():
-            resolved = logo.strip()
-        if not resolved:
-            return None
-        if resolved.startswith('/'):
-            req = self.context.get('request') if hasattr(self, 'context') else None
-            if req:
-                try:
-                    return req.build_absolute_uri(resolved)
-                except Exception:
-                    pass
-        return resolved
+        return _normalize_photo_url(logo, req)
 
     def get_company_initials(self, obj):
         c_name = self.get_company_name(obj)

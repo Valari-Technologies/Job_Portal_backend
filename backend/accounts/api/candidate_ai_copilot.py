@@ -204,7 +204,7 @@ def apply_job_for_candidate(candidate, job_id, user):
             "company": job.hr.company_name if job.hr else "Company",
             "message": (
                 f"📄 A resume is required for **'{job.title}'** at **{job.hr.company_name if job.hr else 'this company'}** (Professional Role).\n\n"
-                f"You haven't uploaded a resume yet. Please upload your resume first on the Resume page, then click apply again!"
+                f"You haven't uploaded a resume yet. Click **Upload Resume** below to upload your PDF/DOCX right here, then apply!"
             )
         }
 
@@ -335,13 +335,19 @@ class CandidateAICopilotChatView(APIView):
                     f"🎉 Done! I have submitted your application for **{apply_res['job_title']}** at **{apply_res['company']}**.\n\n"
                     f"You can track its live progress anytime in your **Applications** tab."
                 )
+                suggested = ["Show my applications", "Find more jobs"]
             else:
                 reply = f"⚠️ {apply_res['message']}"
+                suggested = (
+                    ["Upload Resume", "Show my applications", "Find more jobs"]
+                    if apply_res.get("requires_resume")
+                    else ["Show my applications", "Find more jobs"]
+                )
 
             return Response({
                 "reply": reply,
                 "action_result": apply_res,
-                "suggested_actions": ["Show my applications", "Find more jobs"]
+                "suggested_actions": suggested
             })
 
         # 2. DIRECT ACTION EXECUTION: 'TRACK_APPLICATIONS'
@@ -364,6 +370,95 @@ class CandidateAICopilotChatView(APIView):
 
         # 3. DIRECT INTENT: 'PROFILE_OR_SKILLS_QUERY'
         lower_msg = user_message.lower()
+        normalized_msg = re.sub(r'[^\w\s]', '', lower_msg).strip()
+
+        # 2b. CONVERSATIONAL GREETINGS & SMALL-TALK INTENT
+        greeting_phrases = {
+            'hi', 'hii', 'hiii', 'hai', 'hello', 'helo', 'hey', 'heyy', 'hola',
+            'howdy', 'yo', 'sup', 'namaste', 'vanakkam',
+            'good morning', 'good afternoon', 'good evening', 'gm', 'ga', 'ge',
+            'hi there', 'hello there', 'hey there', 'hi nexiv', 'hello nexiv', 'hey nexiv',
+            'whats up', 'what is up', 'how are you', 'how r u', 'how do you do'
+        }
+        thanks_phrases = {
+            'thanks', 'thank you', 'thank u', 'thx', 'ty', 'tq',
+            'ok', 'okay', 'k', 'cool', 'great', 'nice', 'awesome', 'got it', 'fine'
+        }
+        bye_phrases = {'bye', 'goodbye', 'good bye', 'see you', 'cya', 'take care'}
+        help_phrases = {'help', 'help me', 'who are you', 'what can you do', 'menu', 'options'}
+
+        is_greeting = normalized_msg in greeting_phrases or bool(
+            re.match(r'^(hi+|hai+|hello+|hey+|vanakkam|namaste)\b(\s+(there|nexiv|ai|bro|sir|mam|team))?$', normalized_msg)
+        )
+        is_thanks = normalized_msg in thanks_phrases
+        is_bye = normalized_msg in bye_phrases
+        is_help = normalized_msg in help_phrases
+
+        if not command_action and (is_greeting or is_thanks or is_bye or is_help):
+            prof_data = get_candidate_profile_summary(candidate)
+            cand_name = prof_data["full_name"] or (user.first_name or user.username or "there")
+            has_resume = Resume.objects.filter(candidate=candidate).exists()
+            active_jobs_count = Job.objects.filter(status=Job.Status.PUBLISHED).count()
+            applications_count = Application.objects.filter(candidate=candidate).count()
+
+            live_suggested = []
+            if active_jobs_count > 0:
+                live_suggested.append("Recommend jobs matching my skills")
+            if not has_resume:
+                live_suggested.append("Upload Resume")
+            if applications_count > 0:
+                live_suggested.append("Track my applications")
+            if prof_data["profile_completion"] < 80:
+                live_suggested.append("Complete Profile")
+            if not live_suggested:
+                live_suggested = ["Recommend jobs matching my skills", "Track my applications"]
+
+            reply = None
+            if get_gemini_api_key():
+                try:
+                    llm_res = call_gemini(
+                        (
+                            f"Candidate Live Context:\n"
+                            f"- Name: {cand_name}\n"
+                            f"- Profile Completion: {prof_data['profile_completion']}%\n"
+                            f"- Skills: {', '.join(prof_data['skills']) if prof_data['skills'] else 'None added yet'}\n"
+                            f"- Resume Uploaded: {'Yes' if has_resume else 'No'}\n"
+                            f"- Active Platform Jobs: {active_jobs_count}\n"
+                            f"- Submitted Applications: {applications_count}\n\n"
+                            f"User Message: \"{user_message}\"\n\n"
+                            f"Reply naturally, warmly, and directly to the user's message in 1-2 short sentences as Nexiv (TN Jobz AI Career Copilot), "
+                            f"using their real context above without making up any numbers or jobs."
+                        ),
+                        system_instruction="You are Nexiv, the live AI Career Copilot for TN Jobz. Respond naturally to any greeting, thanks, goodbye, or help question using the candidate's live context."
+                    )
+                    if llm_res.get("success") and llm_res.get("text"):
+                        reply = llm_res["text"].strip()
+                except Exception as llm_err:
+                    logger.warning(f"Gemini conversational reply notice: {llm_err}")
+
+            if not reply:
+                if is_thanks:
+                    reply = f"You're welcome, **{cand_name}**! We currently have **{active_jobs_count}** active job(s) and **{applications_count}** application(s) on your record — let me know anytime you need help."
+                elif is_bye:
+                    reply = f"Goodbye, **{cand_name}**! Best of luck with your **{applications_count}** application(s) — I'm here whenever you come back."
+                elif is_help:
+                    reply = (
+                        f"Hi **{cand_name}**! I'm **Nexiv**. Based on your live profile (**{prof_data['profile_completion']}%** complete, "
+                        f"**{applications_count}** application(s), **{active_jobs_count}** active jobs on TN Jobz), "
+                        f"I can match jobs to your skills, upload your resume right here, apply on command, and track your applications."
+                    )
+                else:
+                    resume_hint = "" if has_resume else " You can also upload your resume right here anytime."
+                    reply = (
+                        f"Hi **{cand_name}**! 👋 There are currently **{active_jobs_count}** active job opening(s) on TN Jobz"
+                        f"{' and your profile is ' + str(prof_data['profile_completion']) + '% complete' if prof_data['profile_completion'] else ''}.{resume_hint} How can I help you?"
+                    )
+
+            return Response({
+                "reply": reply,
+                "suggested_actions": live_suggested
+            })
+
         is_profile_query = any(p in lower_msg for p in [
             'my skill', 'my skills', 'what are my skill', "what's my skill", "whats my skill",
             'what is my skill', 'list my skill', 'show my skill', 'tell my skill', 'check my skill',

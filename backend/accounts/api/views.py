@@ -4039,17 +4039,15 @@ class RecruiterApplicationListView(APIView):
         if job_param and job_param != 'ALL':
             queryset = queryset.filter(job_id=job_param)
 
+        from .serializers import resolve_user_photo
+
         results = []
         for app in queryset:
             c_profile = app.candidate
             c_user = c_profile.user if c_profile else None
             
-            # Avatar URL
-            avatar_url = None
-            if c_user and c_user.profile_picture:
-                avatar_url = request.build_absolute_uri(c_user.profile_picture.url)
-            elif c_profile and c_profile.profile_photo:
-                avatar_url = c_profile.profile_photo if c_profile.profile_photo.startswith('http') else request.build_absolute_uri(c_profile.profile_photo)
+            # Avatar URL (handles DB avatar_data_url, existing storage file, or legacy photo cleanly)
+            avatar_url = resolve_user_photo(c_user, request) if c_user else None
 
             # Resume URL
             resume_url = None
@@ -4386,11 +4384,14 @@ class RecruiterInterviewListView(APIView):
             'application', 'application__candidate', 'application__candidate__user', 'job'
         ).order_by('-scheduled_date', '-scheduled_time')
 
+        from .serializers import resolve_user_photo
+
         results = []
         for inv in interviews:
             cand = inv.application.candidate if inv.application else None
             cand_user = cand.user if cand else None
             cand_name = cand_user.get_full_name() or cand_user.first_name or cand_user.username if cand_user else "Candidate"
+            cand_avatar = resolve_user_photo(cand_user, request) if cand_user else None
             results.append({
                 "id": str(inv.id),
                 "application_id": str(inv.application_id),
@@ -4398,7 +4399,8 @@ class RecruiterInterviewListView(APIView):
                     "id": str(cand.id) if cand else "",
                     "full_name": cand_name,
                     "email": cand_user.email if cand_user else "",
-                    "phone": cand.phone if cand else ""
+                    "phone": cand.phone if cand else "",
+                    "profile_photo": cand_avatar
                 },
                 "candidateName": cand_name,
                 "job": {

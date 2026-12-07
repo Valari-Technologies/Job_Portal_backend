@@ -2420,6 +2420,7 @@ class CandidateJobSerializer(serializers.ModelSerializer):
     company_name = serializers.SerializerMethodField()
     company_logo = serializers.SerializerMethodField()
     company_initials = serializers.SerializerMethodField()
+    company_profile = serializers.SerializerMethodField()
     category_name = serializers.SerializerMethodField()
     industry_id = serializers.SerializerMethodField()
     industry_name = serializers.SerializerMethodField()
@@ -2442,6 +2443,7 @@ class CandidateJobSerializer(serializers.ModelSerializer):
             'company_name',
             'company_logo',
             'company_initials',
+            'company_profile',
             'category',
             'category_name',
             'industry_id',
@@ -2478,21 +2480,68 @@ class CandidateJobSerializer(serializers.ModelSerializer):
             return None
         logo = getattr(obj.hr, 'company_logo', None)
         if not logo and hasattr(obj.hr, 'user') and obj.hr.user:
-            logo = getattr(obj.hr.user, 'profile_photo', None)
+            logo = getattr(obj.hr.user, 'profile_picture', None) or getattr(obj.hr.user, 'profile_photo', None)
         if not logo:
             return None
+        resolved = None
         if hasattr(logo, 'url'):
             try:
-                return logo.url
+                resolved = logo.url
             except Exception:
-                pass
-        if isinstance(logo, str) and logo.strip():
-            return logo.strip()
-        return None
+                resolved = None
+        elif isinstance(logo, str) and logo.strip():
+            resolved = logo.strip()
+        if not resolved:
+            return None
+        if resolved.startswith('/'):
+            req = self.context.get('request') if hasattr(self, 'context') else None
+            if req:
+                try:
+                    return req.build_absolute_uri(resolved)
+                except Exception:
+                    pass
+        return resolved
 
     def get_company_initials(self, obj):
         c_name = self.get_company_name(obj)
         return c_name[0].upper() if c_name else 'E'
+
+    def get_company_profile(self, obj):
+        hr = getattr(obj, 'hr', None)
+        if not hr:
+            return None
+        loc_str = ''
+        if hr.location:
+            try:
+                parts = []
+                curr = hr.location
+                seen = set()
+                while curr and curr.id not in seen:
+                    seen.add(curr.id)
+                    if curr.name:
+                        parts.append(curr.name)
+                    curr = curr.parent
+                loc_str = ', '.join(parts)
+            except Exception:
+                loc_str = getattr(hr.location, 'name', '') or ''
+        if not loc_str:
+            loc_str = hr.company_address or ''
+        extra = hr.extra_data if isinstance(hr.extra_data, dict) else {}
+        verification_status = str(getattr(hr, 'verification_status', '') or 'UNSUBMITTED').upper()
+        return {
+            'company_name': self.get_company_name(obj),
+            'company_logo': self.get_company_logo(obj),
+            'company_initials': self.get_company_initials(obj),
+            'description': hr.company_description or '',
+            'website': hr.company_website or '',
+            'email': hr.company_email or '',
+            'phone': hr.company_phone or '',
+            'location': loc_str,
+            'industry': extra.get('industry') or '',
+            'verification_status': verification_status,
+            'is_verified': verification_status == 'APPROVED',
+            'trust_level': str(getattr(hr, 'trust_level', '') or 'NEW').upper(),
+        }
 
     def get_category_name(self, obj):
         return obj.category.name if obj.category else None

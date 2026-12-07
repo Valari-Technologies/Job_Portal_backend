@@ -240,6 +240,12 @@ def apply_job_for_candidate(candidate, job_id, user):
             except Exception as notify_err:
                 logger.warning("Could not send recruiter notification: %s", notify_err)
 
+    try:
+        from .email_utils import send_application_lifecycle_email
+        send_application_lifecycle_email(application, 'APPLIED')
+    except Exception as mail_err:
+        logger.warning("Could not send application lifecycle email: %s", mail_err)
+
     resume_note = ""
     if is_simple_local and not resume_obj:
         resume_note = "\n\n💡 *Note: For this job, a resume is not required (Simple / Local role), so your application was submitted directly with your candidate profile.*"

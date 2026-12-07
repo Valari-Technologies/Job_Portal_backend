@@ -3774,6 +3774,9 @@ class CandidateApplicationListView(generics.ListAPIView):
                 reference_id=application.id
             )
 
+        from .email_utils import send_application_lifecycle_email
+        send_application_lifecycle_email(application, 'APPLIED', request=request)
+
         return Response(
             CandidateApplicationDetailSerializer(application, context={'request': request}).data,
             status=status.HTTP_201_CREATED
@@ -4226,6 +4229,14 @@ class RecruiterApplicationStatusUpdateView(APIView):
                     reference_id=app.id
                 )
 
+        from .email_utils import send_application_lifecycle_email
+        send_application_lifecycle_email(
+            app,
+            'STATUS_UPDATED',
+            extra={'status': new_status, 'note': note},
+            request=request,
+        )
+
         return Response({
             "message": "Status updated successfully.",
             "status": app.status
@@ -4325,6 +4336,14 @@ class RecruiterApplicationScheduleInterviewView(APIView):
                     reference_type='Interview',
                     reference_id=interview.id
                 )
+
+        from .email_utils import send_application_lifecycle_email
+        send_application_lifecycle_email(
+            app,
+            'INTERVIEW_SCHEDULED',
+            extra={'interview': interview},
+            request=request,
+        )
 
         return Response({
             "message": "Interview scheduled successfully.",
@@ -4484,6 +4503,15 @@ class RecruiterInterviewDetailUpdateView(APIView):
             interview.save()
             _sync_application_on_interview_change(interview)
 
+        if interview.application:
+            from .email_utils import send_application_lifecycle_email
+            send_application_lifecycle_email(
+                interview.application,
+                'INTERVIEW_UPDATED',
+                extra={'interview': interview},
+                request=request,
+            )
+
         return Response({
             "message": "Interview updated successfully.",
             "id": str(interview.id),
@@ -4555,6 +4583,16 @@ class RecruiterInterviewBulkActionView(APIView):
                 inv.save()
                 _sync_application_on_interview_change(inv)
 
+        from .email_utils import send_application_lifecycle_email
+        for inv in interviews:
+            if inv.application:
+                send_application_lifecycle_email(
+                    inv.application,
+                    'INTERVIEW_UPDATED',
+                    extra={'interview': inv},
+                    request=request,
+                )
+
         return Response({
             "message": f"{len(interviews)} interview(s) updated successfully.",
             "updated_count": len(interviews),
@@ -4595,6 +4633,14 @@ class RecruiterApplicationSendMessageView(APIView):
                     reference_type='ApplicationMessage',
                     reference_id=msg.id
                 )
+
+        from .email_utils import send_application_lifecycle_email
+        send_application_lifecycle_email(
+            app,
+            'MESSAGE_RECEIVED',
+            extra={'message_text': msg_text},
+            request=request,
+        )
 
         return Response({
             "message": "Message sent successfully.",

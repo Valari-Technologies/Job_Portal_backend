@@ -2128,7 +2128,7 @@ class EmployerJobSubmitView(APIView):
 
         with transaction.atomic():
             if hr_profile.trust_level in ['TRUSTED', 'HIGH']:
-                job.status = Job.Status.ACTIVE
+                job.status = Job.Status.PUBLISHED
                 job.is_approved = True
                 job.posted_at = timezone.now()
             else:
@@ -4799,11 +4799,11 @@ class RecruiterJobListView(APIView):
             except Exception:
                 pass
 
-        # 10. Status: DRAFT when saved as draft; otherwise ACTIVE for TRUSTED/HIGH or PENDING_REVIEW
+        # 10. Status: DRAFT when saved as draft; otherwise PUBLISHED for TRUSTED/HIGH or PENDING_REVIEW
         if is_draft_request:
             initial_status = Job.Status.DRAFT
         elif hr_profile.trust_level in ['TRUSTED', 'HIGH']:
-            initial_status = Job.Status.ACTIVE
+            initial_status = Job.Status.PUBLISHED
         else:
             initial_status = Job.Status.PENDING_REVIEW
 
@@ -5560,14 +5560,9 @@ class RecruiterDashboardView(APIView):
         pending_count = apps_qs.filter(status__in=['APPLIED', 'UNDER_REVIEW']).count()
         interviews_count = interviews_qs.count()
         hired_count = apps_qs.filter(status='SELECTED').count()
-        # Synchronize live credits with commerce entitlements and jobs posted
-        extra = (hr_profile.extra_data or {}) if hr_profile else {}
-        commerce = extra.get('commerce') or {}
-        plan_allowance = int(commerce.get('allowance', 10))
-        additional_purchased = int(commerce.get('purchased_credits', 0))
-        total_allowance = plan_allowance + additional_purchased
-        jobs_posted_count = jobs_qs.count()
-        job_credits = max(0, total_allowance - jobs_posted_count)
+        # Same credit calculation as the Payments page
+        commerce = ((hr_profile.extra_data or {}) if hr_profile else {}).get('commerce') or {}
+        job_credits = _compute_recruiter_commerce_state(hr_profile)["available_credits"] if hr_profile else 0
 
         # Recent applications (last 5)
         recent_apps_list = []
@@ -5650,6 +5645,7 @@ def _compute_recruiter_commerce_state(hr):
             "total_allowance": 0,
             "used_credits": 0,
             "available_credits": 0,
+            "credits_per_job": 1,
             "is_expired": False,
         }
 
@@ -5657,7 +5653,9 @@ def _compute_recruiter_commerce_state(hr):
     additional_purchased = int(commerce.get('purchased_credits', 0))
     total_allowance = plan_allowance + additional_purchased
     baseline_jobs = int(commerce.get('plan_start_jobs_count', 0))
-    used_credits = max(0, jobs_posted_count - baseline_jobs)
+    # Plans bought before per-job pricing have no value and cost 1 per job.
+    credits_per_job = max(1, int(commerce.get('credits_per_job', 1)))
+    used_credits = min(total_allowance, max(0, jobs_posted_count - baseline_jobs) * credits_per_job)
     available_credits = max(0, total_allowance - used_credits)
 
     is_expired = False
@@ -5681,14 +5679,15 @@ def _compute_recruiter_commerce_state(hr):
         "total_allowance": total_allowance,
         "used_credits": used_credits,
         "available_credits": available_credits,
+        "credits_per_job": credits_per_job,
         "is_expired": is_expired,
     }
 
 
 def _validate_recruiter_posting_credits(hr_profile):
     """
-    Validates that the HR has an active, non-expired plan with at least 1 credit
-    before allowing job creation or submission.
+    Validates that the HR has an active, non-expired plan with enough credits for one
+    job before allowing job creation or submission.
     """
     state = _compute_recruiter_commerce_state(hr_profile)
     if not state["plan_data"]:
@@ -5713,11 +5712,11 @@ def _validate_recruiter_posting_credits(hr_profile):
             ),
             state,
         )
-    if state["available_credits"] <= 0:
+    if state["available_credits"] < state["credits_per_job"]:
         return (
             Response(
                 {
-                    "detail": "You have 0 job posting credits remaining. Please select a new plan to continue posting.",
+                    "detail": "You do not have enough job posting credits. Please select a new plan to continue posting.",
                     "code": "NO_CREDITS",
                 },
                 status=status.HTTP_400_BAD_REQUEST,
@@ -5758,9 +5757,21 @@ class RecruiterCommerceSummaryView(APIView):
         usage_jobs = []
         running_balance = available_credits
         plan_duration = (plan_data.get("duration_days") if isinstance(plan_data, dict) else None) or 30
-        for j in jobs_qs.order_by('-created_at', '-id')[:10]:
+        history = commerce.get('job_history', {})
+        current_jobs = (
+            max(0, state["jobs_posted_count"] - int(commerce.get('plan_start_jobs_count', 0)))
+            if plan_data else 0
+        )
+        for index, j in enumerate(jobs_qs.order_by('-created_at', '-id')[:10]):
             posted_str = j.created_at.strftime("%b %d, %Y") if j.created_at else None
-            credits_used = 1
+            if index < current_jobs:
+                credits_used = state["credits_per_job"]
+                balance_after = running_balance
+                running_balance += credits_used
+            else:
+                past = history.get(str(j.id), {})
+                credits_used = past.get('used', 1)
+                balance_after = past.get('balance', 0)
             usage_jobs.append({
                 "id": str(j.id),
                 "title": j.title,
@@ -5769,9 +5780,15 @@ class RecruiterCommerceSummaryView(APIView):
                 "created_at": posted_str,
                 "duration_days": plan_duration,
                 "credits_used": credits_used,
-                "remaining_balance": running_balance
+                "remaining_balance": balance_after
             })
-            running_balance += credits_used
+
+        # Rows saved before real payments pointed at PDF files that never existed.
+        transactions = [
+            {**t, "invoice_url": t.get("invoice_url")
+                if str(t.get("invoice_url") or "").startswith("/accounts/") else None}
+            for t in transactions
+        ]
 
         return Response({
             "currency": "INR",
@@ -5794,141 +5811,6 @@ class RecruiterCommerceSummaryView(APIView):
             "last_payment_method": last_method,
             "transactions": transactions,
             "usage_jobs": usage_jobs
-        }, status=status.HTTP_200_OK)
-
-
-class RecruiterPlanSubscriptionView(APIView):
-    """
-    Subscribe to a posting plan for the authenticated Recruiter/HR.
-    Enforces finishing the current active plan (0 credits remaining or expired)
-    before purchasing/activating a new plan.
-    """
-    permission_classes = (permissions.IsAuthenticated,)
-
-    def post(self, request):
-        user = request.user
-        if user.role != 'HR' or not hasattr(user, 'hr_profile') or not user.hr_profile:
-            return Response({"detail": "HR Profile required"}, status=status.HTTP_403_FORBIDDEN)
-
-        hr = user.hr_profile
-        state = _compute_recruiter_commerce_state(hr)
-        existing_plan = state["plan_data"]
-        remaining_credits = state["available_credits"]
-        is_expired = state["is_expired"]
-
-        if existing_plan and remaining_credits > 0 and not is_expired:
-            return Response(
-                {
-                    "detail": (
-                        f"Your {existing_plan.get('name', 'current plan')} is still active with "
-                        f"{remaining_credits} credit(s) remaining (valid until {existing_plan.get('valid_until', 'N/A')}). "
-                        "You can purchase a new plan after finishing your current plan."
-                    )
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        extra = dict(hr.extra_data or {})
-        commerce = dict(state["commerce"] or {})
-
-        plan_id = str(request.data.get('plan_id', 'basic')).lower()
-        payment_method = str(request.data.get('payment_method', 'CARD')).upper()
-        now = timezone.now()
-
-        PLANS_CATALOG = {
-            'basic': {
-                'id': 'basic',
-                'name': 'Basic Plan',
-                'price': 0,
-                'formatted_price': 'Free',
-                'duration_days': 30,
-                'credits': 10,
-                'is_free': True,
-                'features': ['10 Job Credits', '7 days listing', 'Standard search visibility']
-            },
-            'professional': {
-                'id': 'professional',
-                'name': 'Professional Plan',
-                'price': 49,
-                'formatted_price': '₹ 49',
-                'duration_days': 30,
-                'credits': 50,
-                'recommended': True,
-                'is_free': False,
-                'features': ['50 Job Credits', '30 days listing', 'Featured listing tag', 'Social network sharing']
-            },
-            'premium': {
-                'id': 'premium',
-                'name': 'Premium Plan',
-                'price': 69,
-                'formatted_price': '₹ 69',
-                'duration_days': 60,
-                'credits': 150,
-                'is_free': False,
-                'features': ['150 Job Credits', '60 days listing', 'Top of search placement', 'Email blast to matching candidates', 'Dedicated account support']
-            }
-        }
-
-        if plan_id not in PLANS_CATALOG:
-            return Response({"detail": "Invalid plan selected."}, status=status.HTTP_400_BAD_REQUEST)
-
-        selected_plan = PLANS_CATALOG[plan_id]
-        valid_until_dt = now + timedelta(days=selected_plan['duration_days'])
-
-        updated_plan_data = {
-            "id": selected_plan['id'],
-            "name": selected_plan['name'],
-            "price": selected_plan['price'],
-            "formatted_price": selected_plan['formatted_price'],
-            "duration_days": selected_plan['duration_days'],
-            "valid_until": valid_until_dt.strftime("%b %d, %Y"),
-            "valid_until_iso": valid_until_dt.isoformat(),
-            "is_free": selected_plan['is_free'],
-            "features": selected_plan['features']
-        }
-
-        commerce['allowance'] = selected_plan['credits']
-        commerce['purchased_credits'] = 0
-        commerce['plan_start_jobs_count'] = state["jobs_posted_count"]
-        commerce['plan'] = updated_plan_data
-
-        if not selected_plan['is_free']:
-            method_labels = {
-                'UPI': 'UPI Payment',
-                'CARD': 'Credit / Debit Card',
-                'NET_BANKING': 'Net Banking',
-            }
-            normalized_method = payment_method if payment_method in method_labels else 'UPI'
-            commerce['last_payment_method'] = {
-                'type': normalized_method,
-                'label': method_labels[normalized_method],
-                'used_at': now.strftime('%b %d, %Y')
-            }
-        else:
-            commerce['last_payment_method'] = None
-
-        # Record Transaction
-        existing_txns = commerce.get('transactions', [])
-        txn_id = f"TXN_{int(now.timestamp())}"
-        new_txn = {
-            "id": txn_id,
-            "date": now.strftime("%b %d, %Y"),
-            "description": f"{selected_plan['name']} - {selected_plan['credits']} Credits",
-            "amount": selected_plan['price'],
-            "formatted_amount": selected_plan['formatted_price'],
-            "status": "SUCCESS",
-            "invoice_url": f"/media/invoices/{txn_id}.pdf"
-        }
-        commerce['transactions'] = [new_txn] + existing_txns
-
-        extra['commerce'] = commerce
-        hr.extra_data = extra
-        hr.save(update_fields=['extra_data'])
-
-        return Response({
-            "success": True,
-            "message": f"Successfully activated {selected_plan['name']}! {selected_plan['credits']} job credits added.",
-            "commerce": commerce
         }, status=status.HTTP_200_OK)
 
 

@@ -1373,3 +1373,38 @@ def handle_user_post_save(sender, instance, created, raw=False, **kwargs):
             # Remove any candidate or HR profiles if the user is an Admin or Super Admin
             CandidateProfile.objects.filter(user=instance).delete()
             HRProfile.objects.filter(user=instance).delete()
+
+
+class PaymentOrder(models.Model):
+    """One Razorpay order for a recruiter posting plan."""
+
+    class Status(models.TextChoices):
+        CREATED = "CREATED", "Created"
+        PAID = "PAID", "Paid"
+        FAILED = "FAILED", "Failed"
+        REFUNDED = "REFUNDED", "Refunded"
+
+    # PROTECT: payment records must outlive accidental profile deletion.
+    hr = models.ForeignKey(HRProfile, on_delete=models.PROTECT, related_name="payment_orders")
+    plan_id = models.CharField(max_length=30)
+    plan_name = models.CharField(max_length=100)
+    credits = models.PositiveIntegerField()
+    credits_per_job = models.PositiveIntegerField()
+    amount_paise = models.PositiveIntegerField()
+    razorpay_order_id = models.CharField(max_length=64, unique=True)
+    razorpay_payment_id = models.CharField(max_length=64, blank=True)
+    payment_method = models.CharField(max_length=30, blank=True)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.CREATED)
+    created_at = models.DateTimeField(auto_now_add=True)
+    paid_at = models.DateTimeField(blank=True, null=True)
+
+    class Meta:
+        db_table = "payment_orders"
+        ordering = ["-created_at"]
+
+    @property
+    def invoice_number(self):
+        return f"TNJ-{self.created_at:%Y}-{self.pk:06d}"
+
+    def __str__(self):
+        return f"{self.invoice_number} {self.plan_name} ({self.status})"

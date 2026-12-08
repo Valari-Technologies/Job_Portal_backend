@@ -79,12 +79,18 @@ from .views import (
     RecruiterJobListView,
     RecruiterDashboardView,
     RecruiterCommerceSummaryView,
-    RecruiterPlanSubscriptionView,
     AdminAnalyticsView,
     AdminDeleteCandidateView,
     AdminCandidateActionView,
     AdminGlobalSearchView,
     AdminDashboardView,
+)
+
+from .payments import (
+    RazorpayCreateOrderView,
+    RazorpayVerifyPaymentView,
+    RazorpayWebhookView,
+    RecruiterInvoiceDownloadView,
 )
 
 urlpatterns = [
@@ -405,5 +411,8 @@ urlpatterns = [
     path('recruiter/dashboard/', RecruiterDashboardView.as_view(), name='recruiter_dashboard'),
     path('admin/dashboard/', AdminDashboardView.as_view(), name='admin_dashboard'),
     path('recruiter/commerce-summary/', RecruiterCommerceSummaryView.as_view(), name='recruiter_commerce_summary'),
-    path('recruiter/commerce/subscribe/', RecruiterPlanSubscriptionView.as_view(), name='recruiter_plan_subscribe'),
+    path('recruiter/commerce/razorpay/order/', RazorpayCreateOrderView.as_view(), name='razorpay_create_order'),
+    path('recruiter/commerce/razorpay/verify/', RazorpayVerifyPaymentView.as_view(), name='razorpay_verify_payment'),
+    path('recruiter/commerce/razorpay/webhook/', RazorpayWebhookView.as_view(), name='razorpay_webhook'),
+    path('recruiter/commerce/invoices/<int:pk>/', RecruiterInvoiceDownloadView.as_view(), name='recruiter_invoice_download'),
 ]

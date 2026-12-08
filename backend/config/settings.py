@@ -45,6 +45,11 @@ SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 # Google Gemini LLM API Configuration for AI Copilot and Resume Optimizer
 GEMINI_API_KEY = config('GEMINI_API_KEY', default='')
 
+# Razorpay (secrets come from the environment; never commit them)
+RAZORPAY_KEY_ID = config('RAZORPAY_KEY_ID', default='')
+RAZORPAY_KEY_SECRET = config('RAZORPAY_KEY_SECRET', default='')
+RAZORPAY_WEBHOOK_SECRET = config('RAZORPAY_WEBHOOK_SECRET', default='')
+
 
 # Application definition
 

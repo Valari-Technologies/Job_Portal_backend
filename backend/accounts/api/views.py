@@ -5018,17 +5018,25 @@ class AdminAnalyticsView(APIView):
         prev_window_start = now - timedelta(days=2 * days)
 
         # 1. Base DB counts (100% live)
+        def _distinct_emp_count(qs):
+            seen = set()
+            for emp in qs.only('id', 'company_name', 'location_id', 'company_address'):
+                comp_key = (emp.company_name or '').strip().lower() or f"hr_{emp.id}"
+                loc_key = emp.location_id if emp.location_id else (emp.company_address or '').strip().lower()
+                seen.add((comp_key, loc_key))
+            return len(seen)
+
         active_jobs_qs = jobs_base.filter(status__in=['PUBLISHED', 'ACTIVE'])
         live_jobs_count = active_jobs_qs.count()
         total_jobs_count = jobs_base.count()
         total_apps_count = apps_base.count()
-        verified_employers_count = hr_base.filter(verification_status='APPROVED').count()
-        total_employers_count = hr_base.count()
-        pending_employers_count = hr_base.filter(verification_status='PENDING').count()
+        verified_employers_count = _distinct_emp_count(hr_base.filter(verification_status='APPROVED'))
+        total_employers_count = _distinct_emp_count(hr_base)
+        pending_employers_count = _distinct_emp_count(hr_base.filter(verification_status='PENDING'))
         active_employers_qs = hr_base.filter(user__status=User.Status.ACTIVE)
-        active_employers_count = active_employers_qs.count()
-        sa_employers_count = active_employers_qs.filter(user__created_by__role=User.Role.SUPER_ADMIN).count()
-        admin_employers_count = active_employers_qs.filter(user__created_by__role=User.Role.ADMIN).count()
+        active_employers_count = _distinct_emp_count(active_employers_qs)
+        sa_employers_count = _distinct_emp_count(active_employers_qs.filter(user__created_by__role=User.Role.SUPER_ADMIN))
+        admin_employers_count = _distinct_emp_count(active_employers_qs.filter(user__created_by__role=User.Role.ADMIN))
         total_candidates_count = cand_base.count()
         admins_base = User.objects.filter(role=User.Role.ADMIN).exclude(status=User.Status.DELETED)
         total_admins_count = admins_base.count()
@@ -5045,12 +5053,12 @@ class AdminAnalyticsView(APIView):
         prev_apps = apps_base.filter(applied_at__gte=prev_month_start, applied_at__lt=month_start).count()
         apps_change = _pct_change(curr_apps, prev_apps, total_apps_count)
 
-        curr_emps = hr_base.filter(verification_status='APPROVED', created_at__gte=month_start).count()
-        prev_emps = hr_base.filter(verification_status='APPROVED', created_at__gte=prev_month_start, created_at__lt=month_start).count()
+        curr_emps = _distinct_emp_count(hr_base.filter(verification_status='APPROVED', created_at__gte=month_start))
+        prev_emps = _distinct_emp_count(hr_base.filter(verification_status='APPROVED', created_at__gte=prev_month_start, created_at__lt=month_start))
         emps_change = _pct_change(curr_emps, prev_emps, verified_employers_count)
 
-        curr_active_emps = active_employers_qs.filter(created_at__gte=month_start).count()
-        prev_active_emps = active_employers_qs.filter(created_at__gte=prev_month_start, created_at__lt=month_start).count()
+        curr_active_emps = _distinct_emp_count(active_employers_qs.filter(created_at__gte=month_start))
+        prev_active_emps = _distinct_emp_count(active_employers_qs.filter(created_at__gte=prev_month_start, created_at__lt=month_start))
         active_emps_change = _pct_change(curr_active_emps, prev_active_emps, active_employers_count)
 
         curr_admins = admins_base.filter(created_at__gte=month_start).count()

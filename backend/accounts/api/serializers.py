@@ -324,17 +324,34 @@ class ExperienceSerializer(serializers.ModelSerializer):
 
 
 class ResumeSerializer(serializers.ModelSerializer):
+    file_url = serializers.SerializerMethodField()
+
     class Meta:
         model = Resume
         fields = (
             'id',
             'file_path',
+            'file_url',
             'file_name',
             'is_default',
             'uploaded_at',
             'created_at',
             'updated_at'
         )
+
+    def get_file_url(self, obj):
+        request = self.context.get('request')
+        if obj.pk and (obj.file_data or obj.file_path):
+            rel = f"/accounts/candidate/resumes/{obj.pk}/file/"
+            return request.build_absolute_uri(rel) if request else rel
+        if obj.file_url:
+            return obj.file_url
+        if obj.file_path:
+            try:
+                return request.build_absolute_uri(obj.file_path.url) if request else obj.file_path.url
+            except Exception:
+                return str(obj.file_path)
+        return None
 
 
 class CandidateProfileSerializer(serializers.ModelSerializer):
@@ -1655,11 +1672,9 @@ class CandidateUserSerializer(serializers.ModelSerializer):
                 db_resumes = []
             for r in db_resumes:
                 file_url = ''
-                if r.file_path:
-                    try:
-                        file_url = request.build_absolute_uri(r.file_path.url) if request else r.file_path.url
-                    except Exception:
-                        file_url = str(r.file_path)
+                if r.pk and (r.file_data or r.file_path):
+                    rel = f"/accounts/candidate/resumes/{r.pk}/file/"
+                    file_url = request.build_absolute_uri(rel) if request else rel
                 elif r.file_url:
                     file_url = r.file_url
                 resume_list.append({

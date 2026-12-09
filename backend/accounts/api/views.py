@@ -14,6 +14,9 @@ from ..models import (
 )
 from ..services.audit_service import log_audit_event
 from ..services.profile_completion import calculate_candidate_profile_completion
+from django.http import HttpResponse
+from django.utils.decorators import method_decorator
+from django.views.decorators.clickjacking import xframe_options_exempt
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.contrib.auth.password_validation import validate_password
 from django.core.mail import send_mail
@@ -275,7 +278,6 @@ class AdminEmailChangeRequestView(APIView):
 
     def post(self, request):
         from django.core.validators import validate_email as django_validate_email
-        from django.core.exceptions import ValidationError as DjangoValidationError
 
         new_email = str(request.data.get('new_email') or '').strip().lower()
         reason = str(request.data.get('reason') or '').strip()
@@ -346,7 +348,6 @@ class SuperAdminUpdateAdminEmailView(APIView):
 
     def patch(self, request, user_id):
         from django.core.validators import validate_email as django_validate_email
-        from django.core.exceptions import ValidationError as DjangoValidationError
         from accounts.models import AdminProfile
 
         new_email = str(request.data.get('email') or '').strip().lower()
@@ -3382,6 +3383,13 @@ class CandidateResumeListView(APIView):
         file_name = data_name = request.data.get('file_name') or file_obj.name
         is_default = request.data.get('is_default', 'false').lower() == 'true' or not candidate_profile.resumes.exists()
 
+        try:
+            raw_bytes = file_obj.read()
+            file_obj.seek(0)
+        except Exception:
+            raw_bytes = None
+        content_type = getattr(file_obj, 'content_type', '') or 'application/pdf'
+
         with transaction.atomic():
             if is_default:
                 candidate_profile.resumes.update(is_default=False)
@@ -3390,6 +3398,8 @@ class CandidateResumeListView(APIView):
                 candidate=candidate_profile,
                 file_path=file_obj,
                 file_name=file_name,
+                file_data=raw_bytes,
+                content_type=content_type,
                 is_default=is_default
             )
 
@@ -3450,6 +3460,40 @@ class CandidateResumeDeleteView(APIView):
                 next_resume.save()
 
         return Response({"message": "Resume deleted successfully."}, status=status.HTTP_200_OK)
+
+
+@method_decorator(xframe_options_exempt, name='dispatch')
+class CandidateResumeFileView(APIView):
+    """
+    Serve resume file directly from PostgreSQL (file_data) with disk fallback,
+    exempt from X-Frame-Options so cross-origin iframe previews work cleanly.
+    """
+    permission_classes = (permissions.AllowAny,)
+
+    def get(self, request, pk):
+        try:
+            resume = Resume.objects.get(pk=pk)
+        except Resume.DoesNotExist:
+            return Response({"detail": "Resume not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        content_bytes = None
+        if resume.file_data:
+            content_bytes = bytes(resume.file_data)
+        elif resume.file_path and hasattr(resume.file_path, 'path') and os.path.isfile(resume.file_path.path):
+            try:
+                with open(resume.file_path.path, 'rb') as f:
+                    content_bytes = f.read()
+            except Exception:
+                content_bytes = None
+
+        if not content_bytes:
+            return Response({"detail": "Resume file content not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        safe_name = (resume.file_name or 'resume.pdf').replace('"', '')
+        resp = HttpResponse(content_bytes, content_type=resume.content_type or 'application/pdf')
+        resp['Content-Disposition'] = f'inline; filename="{safe_name}"'
+        resp['Content-Security-Policy'] = 'frame-ancestors *'
+        return resp
 
 
 class CandidateJobListView(generics.ListAPIView):

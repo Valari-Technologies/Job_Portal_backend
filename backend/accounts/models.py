@@ -598,6 +598,15 @@ class Resume(models.Model):
         blank=True,
         null=True
     )
+    file_data = models.BinaryField(
+        blank=True,
+        null=True
+    )
+    content_type = models.CharField(
+        max_length=100,
+        blank=True,
+        default="application/pdf"
+    )
     uploaded_at = models.DateTimeField(
         auto_now_add=True
     )

@@ -458,6 +458,12 @@ class CandidateAIResumeSaveTailoredView(APIView):
 
         set_as_default = str(request.data.get('set_default', 'true')).lower() != 'false'
 
+        try:
+            raw_bytes = tailored_file.read()
+            tailored_file.seek(0)
+        except Exception:
+            raw_bytes = None
+
         with transaction.atomic():
             if set_as_default:
                 candidate_profile.resumes.update(is_default=False)
@@ -466,6 +472,8 @@ class CandidateAIResumeSaveTailoredView(APIView):
                 candidate=candidate_profile,
                 file_path=tailored_file,
                 file_name=title,
+                file_data=raw_bytes,
+                content_type=getattr(tailored_file, 'content_type', '') or 'application/pdf',
                 is_default=set_as_default
             )
 

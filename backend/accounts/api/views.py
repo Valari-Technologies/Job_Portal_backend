@@ -22,6 +22,7 @@ from django.utils.http import urlsafe_base64_encode, urlsafe_base64_decode
 from django.contrib.auth.tokens import default_token_generator
 from rest_framework import generics, permissions, status
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 from rest_framework_simplejwt.views import TokenObtainPairView
 from django.contrib.auth import get_user_model
@@ -819,79 +820,116 @@ class EmployerProfileView(APIView):
 class PasswordResetRequestView(APIView):
     """
     API endpoint to initiate secure password reset request.
-    Always returns generic success message to prevent user enumeration.
+    Validates that the email belongs to an active registered user,
+    protected by ScopedRateThrottle (5 requests/min per IP).
     """
     permission_classes = (permissions.AllowAny,)
+    throttle_classes = (ScopedRateThrottle,)
+    throttle_scope = 'password_reset'
 
     def post(self, request):
         serializer = PasswordResetRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         email = serializer.validated_data['email']
 
-        safe_response = {
-            "message": "If an account exists for this email, reset instructions will be sent."
-        }
+        user = User.objects.filter(email__iexact=email).first()
+        if not user:
+            log_audit_event(
+                actor=None,
+                actor_email=email,
+                action='PASSWORD_RESET_REQUEST',
+                target_type='User',
+                target_repr=email,
+                outcome='FAILURE',
+                description=f"Password reset requested for unregistered email {email}",
+                request=request
+            )
+            return Response(
+                {"detail": "No registered account found with this email address."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
 
-        try:
-            user = User.objects.filter(email__iexact=email).first()
-            if user and user.is_active and user.status == User.Status.ACTIVE:
-                uid = urlsafe_base64_encode(force_bytes(user.pk))
-                token = default_token_generator.make_token(user)
-                frontend_origin = (
-                    request.META.get('HTTP_ORIGIN')
-                    or getattr(settings, 'FRONTEND_URL', None)
-                    or 'http://localhost:5173'
-                ).rstrip('/')
-                portal_suffix = "?portal=admin" if user.role in (User.Role.ADMIN, User.Role.SUPER_ADMIN) else ""
-                reset_link = f"{frontend_origin}/reset-password/{uid}/{token}{portal_suffix}"
-                display_name = user.get_full_name() or user.username or user.email
+        if not user.is_active or user.status != User.Status.ACTIVE:
+            log_audit_event(
+                actor=user,
+                actor_email=user.email,
+                action='PASSWORD_RESET_REQUEST',
+                target_type='User',
+                target_id=user.id,
+                target_repr=user.email,
+                outcome='FAILURE',
+                description=f"Password reset requested for inactive account {user.email}",
+                request=request
+            )
+            return Response(
+                {"detail": "This account is not active. Please contact support."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
-                from .email_utils import send_platform_email
-                _reset_sent, reset_err = send_platform_email(
-                    to_email=user.email,
-                    subject="TN Jobz - Reset Your Password",
-                    message=(
-                        f"Hello {display_name},\n\n"
-                        f"Please use the link below to reset your TN Jobz password:\n"
-                        f"{reset_link}\n\n"
-                        f"This link is valid for 24 hours."
-                    ),
-                )
-                if reset_err:
-                    print(f"[PASSWORD RESET EMAIL ERROR] Failed sending to {user.email}: {reset_err}")
+        uid = urlsafe_base64_encode(force_bytes(user.pk))
+        token = default_token_generator.make_token(user)
+        frontend_origin = (
+            request.META.get('HTTP_ORIGIN')
+            or getattr(settings, 'FRONTEND_URL', None)
+            or 'http://localhost:5173'
+        ).rstrip('/')
+        portal_suffix = "?portal=admin" if user.role in (User.Role.ADMIN, User.Role.SUPER_ADMIN) else ""
+        reset_link = f"{frontend_origin}/reset-password/{uid}/{token}{portal_suffix}"
+        display_name = user.get_full_name() or user.username or user.email
 
-                # Terminal log for local development convenience
-                print("\n==================================================")
-                print(f"[PASSWORD RESET EMAIL] Recipient: {user.email}")
-                print(f"[RESET LINK]: {reset_link}")
-                print("==================================================\n")
+        from .email_utils import send_platform_email
+        _reset_sent, reset_err = send_platform_email(
+            to_email=user.email,
+            subject="TN Jobz - Reset Your Password",
+            message=(
+                f"Hello {display_name},\n\n"
+                f"Please use the link below to reset your TN Jobz password:\n"
+                f"{reset_link}\n\n"
+                f"This link is valid for 24 hours."
+            ),
+        )
+        if reset_err:
+            print(f"[PASSWORD RESET EMAIL ERROR] Failed sending to {user.email}: {reset_err}")
 
-                log_audit_event(
-                    actor=user,
-                    actor_email=user.email,
-                    action='PASSWORD_RESET_REQUEST',
-                    target_type='User',
-                    target_id=user.id,
-                    target_repr=user.email,
-                    outcome='SUCCESS',
-                    description=f"Password reset requested for {user.email}",
-                    request=request
-                )
-            else:
-                log_audit_event(
-                    actor=None,
-                    actor_email=email,
-                    action='PASSWORD_RESET_REQUEST',
-                    target_type='User',
-                    target_repr=email,
-                    outcome='SUCCESS',
-                    description=f"Password reset requested for {email} (user non-existent or inactive)",
-                    request=request
-                )
-        except Exception:
-            pass
+        # Terminal log for local development convenience
+        print("\n==================================================")
+        print(f"[PASSWORD RESET EMAIL] Recipient: {user.email}")
+        print(f"[RESET LINK]: {reset_link}")
+        print("==================================================\n")
 
-        return Response(safe_response, status=status.HTTP_200_OK)
+        if not _reset_sent:
+            log_audit_event(
+                actor=user,
+                actor_email=user.email,
+                action='PASSWORD_RESET_REQUEST',
+                target_type='User',
+                target_id=user.id,
+                target_repr=user.email,
+                outcome='FAILURE',
+                description=f"Failed to send password reset email to {user.email}: {reset_err}",
+                request=request
+            )
+            return Response(
+                {"detail": "Failed to send password reset email. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        log_audit_event(
+            actor=user,
+            actor_email=user.email,
+            action='PASSWORD_RESET_REQUEST',
+            target_type='User',
+            target_id=user.id,
+            target_repr=user.email,
+            outcome='SUCCESS',
+            description=f"Password reset requested for {user.email}",
+            request=request
+        )
+
+        return Response(
+            {"message": "Password reset link has been sent to your registered email address."},
+            status=status.HTTP_200_OK,
+        )
 
 
 class PasswordResetConfirmView(APIView):

@@ -33,7 +33,6 @@ from .serializers import (
     encode_image_to_data_url,
     resolve_user_photo,
     CandidateRegisterSerializer,
-    HRRegisterSerializer,
     AdminCreateUserSerializer,
     AdminUserSerializer,
     GoogleLoginSerializer,
@@ -96,43 +95,6 @@ class CandidateRegisterView(generics.CreateAPIView):
                 "user": serializer.data
             },
             status=status.HTTP_201_CREATED
-        )
-
-
-class HRRegisterView(generics.CreateAPIView):
-    """
-    API endpoint for registering HR users.
-    """
-    queryset = User.objects.all()
-    serializer_class = HRRegisterSerializer
-    permission_classes = (permissions.IsAuthenticated, IsAdminRole)
-
-    def create(self, request, *args, **kwargs):
-        serializer = self.get_serializer(data=request.data, context={'request': request})
-        serializer.is_valid(raise_exception=True)
-        self.perform_create(serializer)
-        headers = self.get_success_headers(serializer.data)
-        user = serializer.instance
-
-        hr_profile = getattr(user, 'hr_profile', None)
-        comp = hr_profile.company_name if hr_profile else user.username
-
-        # Notify Super Admins & Moderators of new employer registration
-        notify_super_admins_and_moderators(
-            notification_type='EMPLOYER_REGISTRATION',
-            title='New Employer Registered',
-            message=f"New employer account '{comp}' ({user.email}) registered on TN Jobz.",
-            reference_type='User',
-            reference_id=user.id
-        )
-
-        return Response(
-            {
-                "message": "HR created successfully.",
-                "user": serializer.data
-            },
-            status=status.HTTP_201_CREATED,
-            headers=headers
         )
 
 
@@ -2708,6 +2670,10 @@ class AdminBroadcastNotificationView(APIView):
         if not message:
             return Response({"detail": "Message body is required for notification broadcast."}, status=status.HTTP_400_BAD_REQUEST)
 
+        valid_targets = {'ALL', 'CANDIDATE', 'HR', 'ADMIN'}
+        if target_role not in valid_targets:
+            return Response({"detail": f"Invalid target audience '{target_role}'."}, status=status.HTTP_400_BAD_REQUEST)
+
         users_query = User.objects.filter(status=User.Status.ACTIVE)
         if target_role == 'CANDIDATE':
             users_query = users_query.filter(role=User.Role.CANDIDATE)
@@ -2715,7 +2681,9 @@ class AdminBroadcastNotificationView(APIView):
             users_query = users_query.filter(role=User.Role.HR)
         elif target_role == 'ADMIN':
             users_query = users_query.filter(role__in=[User.Role.ADMIN, User.Role.SUPER_ADMIN])
-        # 'ALL' targets all active users
+        else:
+            # 'ALL' targets all active Candidates and Employers/HRs
+            users_query = users_query.filter(role__in=[User.Role.CANDIDATE, User.Role.HR])
 
         target_users = list(users_query)
         if not target_users:

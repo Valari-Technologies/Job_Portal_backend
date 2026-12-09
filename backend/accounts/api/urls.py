@@ -4,7 +4,6 @@ from .candidate_ai_copilot import CandidateAICopilotChatView
 from .candidate_ai_resume import CandidateAIResumeAnalyzeView, CandidateAIResumeSaveTailoredView
 from .views import (
     CandidateRegisterView,
-    HRRegisterView,
     AdminCreateUserView,
     AdminListView,
     AdminEmailChangeRequestView,
@@ -100,11 +99,6 @@ urlpatterns = [
         'register/candidate/',
         CandidateRegisterView.as_view(),
         name='register_candidate'
-    ),
-    path(
-        'register/hr/',
-        HRRegisterView.as_view(),
-        name='register_hr'
     ),
     path(
         'admin/create-user/',

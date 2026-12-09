@@ -1284,6 +1284,18 @@ class LocationListView(generics.ListCreateAPIView):
         return [permissions.AllowAny()]
 
     def get_queryset(self):
+        # Ensure any location linked to an existing job (and its ancestors) is active in the live catalog
+        linked_loc_ids = set(JobLocation.objects.values_list('location_id', flat=True))
+        if linked_loc_ids:
+            parent_lookup = dict(Location.objects.values_list('id', 'parent_id'))
+            to_activate = set()
+            for lid in linked_loc_ids:
+                curr = lid
+                while curr and curr not in to_activate:
+                    to_activate.add(curr)
+                    curr = parent_lookup.get(curr)
+            Location.objects.filter(id__in=to_activate, is_active=False).update(is_active=True)
+
         queryset = Location.objects.filter(is_active=True).select_related('parent').order_by('name')
         
         location_type = self.request.query_params.get('location_type', '').strip()

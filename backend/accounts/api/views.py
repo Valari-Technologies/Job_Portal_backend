@@ -775,6 +775,46 @@ class EmployerProfileView(APIView):
             request.user.phone_number = request.data['phone_number']
             request.user.save(update_fields=['phone_number', 'updated_at'])
 
+        # Sync Location hierarchy (State -> District -> City -> Locality) into Super Admin Catalog
+        state_str = (request.data.get('state') or '').strip()
+        district_str = (request.data.get('district') or '').strip()
+        city_str = (request.data.get('city') or '').strip()
+        locality_str = (request.data.get('locality') or '').strip()
+        if any([state_str, district_str, city_str, locality_str]):
+            def _resolve_company_loc(name_val, loc_type, parent_obj=None):
+                if not name_val:
+                    return None
+                existing = Location.objects.filter(
+                    name__iexact=name_val, location_type=loc_type, parent=parent_obj
+                ).first()
+                if existing:
+                    if not existing.is_active:
+                        existing.is_active = True
+                        existing.save(update_fields=['is_active'])
+                    return existing
+                if parent_obj is None:
+                    top_existing = Location.objects.filter(
+                        name__iexact=name_val, location_type=loc_type, is_active=True
+                    ).first()
+                    if top_existing:
+                        return top_existing
+                return Location.objects.create(
+                    name=name_val,
+                    location_type=loc_type,
+                    parent=parent_obj,
+                    is_active=True,
+                )
+
+            effective_state = state_str or 'Tamil Nadu'
+            state_loc = _resolve_company_loc(effective_state, Location.LocationType.STATE, None)
+            dist_loc = _resolve_company_loc(district_str, Location.LocationType.DISTRICT, state_loc)
+            city_loc = _resolve_company_loc(city_str, Location.LocationType.CITY, dist_loc or state_loc)
+            locality_loc = _resolve_company_loc(locality_str, Location.LocationType.LOCALITY, city_loc or dist_loc or state_loc)
+            target_loc = locality_loc or city_loc or dist_loc or state_loc
+            if target_loc:
+                profile.location = target_loc
+                profile.save(update_fields=['location', 'updated_at'])
+
         return Response(
             EmployerProfileSerializer(profile, context={'request': request}).data,
             status=status.HTTP_200_OK

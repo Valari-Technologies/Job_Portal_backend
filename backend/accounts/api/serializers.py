@@ -1324,6 +1324,7 @@ class EmployerProfileSerializer(serializers.ModelSerializer):
     linkedin_url = serializers.SerializerMethodField()
     company_logo = serializers.SerializerMethodField()
     profile_photo = serializers.SerializerMethodField()
+    location_details = serializers.SerializerMethodField()
 
     class Meta:
         model = HRProfile
@@ -1346,12 +1347,41 @@ class EmployerProfileSerializer(serializers.ModelSerializer):
             'profile_photo',
             'designation',
             'location',
+            'location_details',
             'verification_status',
             'trust_level',
             'created_at',
             'updated_at',
         )
         read_only_fields = ('id', 'user_id', 'email', 'role', 'status', 'verification_status', 'trust_level', 'created_at', 'updated_at')
+
+    def get_location_details(self, obj):
+        loc = getattr(obj, 'location', None)
+        if not loc:
+            return None
+        parts = {'state': '', 'district': '', 'city': '', 'locality': ''}
+        chain = []
+        curr = loc
+        seen = set()
+        while curr and curr.id not in seen:
+            seen.add(curr.id)
+            chain.append(curr.name)
+            ltype = str(curr.location_type or '').upper()
+            if ltype == 'STATE':
+                parts['state'] = curr.name
+            elif ltype == 'DISTRICT':
+                parts['district'] = curr.name
+            elif ltype == 'CITY':
+                parts['city'] = curr.name
+            elif ltype == 'LOCALITY':
+                parts['locality'] = curr.name
+            curr = curr.parent
+        return {
+            'id': loc.id,
+            'name': loc.name,
+            'full_path': ', '.join(chain),
+            **parts,
+        }
 
     def get_full_name(self, obj):
         return f"{obj.user.first_name} {obj.user.last_name}".strip() or obj.user.username
@@ -1725,6 +1755,7 @@ class EmployerUserSerializer(serializers.ModelSerializer):
     company_description = serializers.CharField(source='hr_profile.company_description', read_only=True)
     company_logo = serializers.SerializerMethodField()
     profile_photo = serializers.SerializerMethodField()
+    location_details = serializers.SerializerMethodField()
     designation = serializers.CharField(source='hr_profile.designation', read_only=True)
     verification_status = serializers.CharField(source='hr_profile.verification_status', read_only=True)
     trust_level = serializers.CharField(source='hr_profile.trust_level', read_only=True)

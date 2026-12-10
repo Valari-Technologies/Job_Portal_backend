@@ -14,6 +14,7 @@ from ..models import (
 )
 from ..services.audit_service import log_audit_event
 from ..services.profile_completion import calculate_candidate_profile_completion
+from ..services.match_score import calculate_match_score
 from django.http import HttpResponse
 from django.utils.decorators import method_decorator
 from django.views.decorators.clickjacking import xframe_options_exempt
@@ -4070,27 +4071,35 @@ class PublicCompanyListView(APIView):
             })
         return Response(data, status=status.HTTP_200_OK)
 
+def _recruiter_applications(user):
+    """
+    Applications this user may see or change: an HR gets only those for their
+    own jobs, Admin and Super Admin get all. The recruiter application views
+    must look applications up through this.
+    """
+    if user.role != 'HR':
+        return Application.objects.all()
+    hr_profile = getattr(user, 'hr_profile', None)
+    if hr_profile is None:
+        return Application.objects.none()
+    return Application.objects.filter(job__hr=hr_profile)
+
+
 class RecruiterApplicationListView(APIView):
     """
     List applications received for jobs posted by the authenticated Recruiter/HR or Admin.
     Includes full candidate profile, skills, experience, and uploaded resume details.
     """
-    permission_classes = (permissions.IsAuthenticated,)
+    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsAdminRole)
 
     def get(self, request):
         user = request.user
-        queryset = Application.objects.all().select_related(
+        queryset = _recruiter_applications(user).select_related(
             'job', 'job__hr', 'candidate', 'candidate__user', 'resume'
         ).prefetch_related(
-            'interviews', 'messages', 'candidate__experiences', 'candidate__educations', 'candidate__candidate_skills'
+            'interviews', 'messages', 'candidate__experiences', 'candidate__educations',
+            'candidate__candidate_skills__skill', 'job__job_skills__skill', 'job__job_locations__location'
         ).order_by('-applied_at')
-
-        # Filter strictly by HR if authenticated user is HR
-        if user.role == 'HR':
-            if hasattr(user, 'hr_profile') and user.hr_profile:
-                queryset = queryset.filter(job__hr=user.hr_profile)
-            else:
-                queryset = Application.objects.none()
 
         # Optional filters
         status_param = request.query_params.get('status', '').strip().upper()
@@ -4190,6 +4199,7 @@ class RecruiterApplicationListView(APIView):
                 "id": str(app.id),
                 "job_id": str(app.job_id),
                 "status": app.status,
+                "match_score": calculate_match_score(app.job, c_profile) if c_profile else None,
                 "applied_at": app.applied_at.isoformat(),
                 "applied_time": app.applied_at.strftime('%b %d, %Y'),
                 "candidate_note": app.remarks or '',
@@ -4236,11 +4246,11 @@ class RecruiterApplicationStatusUpdateView(APIView):
     Update application status (VIEWED, SHORTLISTED, INTERVIEW, SELECTED, REJECTED)
     by Recruiter/HR. Records history and creates Candidate notification.
     """
-    permission_classes = (permissions.IsAuthenticated,)
+    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsAdminRole)
 
     def patch(self, request, pk):
         try:
-            app = Application.objects.get(pk=pk)
+            app = _recruiter_applications(request.user).get(pk=pk)
         except Application.DoesNotExist:
             return Response({"detail": "Application not found."}, status=status.HTTP_404_NOT_FOUND)
 
@@ -4309,11 +4319,11 @@ class RecruiterApplicationScheduleInterviewView(APIView):
     Creates an Interview object, updates application status to INTERVIEW,
     and notifies candidate.
     """
-    permission_classes = (permissions.IsAuthenticated,)
+    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsAdminRole)
 
     def post(self, request, pk):
         try:
-            app = Application.objects.get(pk=pk)
+            app = _recruiter_applications(request.user).get(pk=pk)
         except Application.DoesNotExist:
             return Response({"detail": "Application not found."}, status=status.HTTP_404_NOT_FOUND)
 
@@ -4668,11 +4678,11 @@ class RecruiterApplicationSendMessageView(APIView):
     """
     Send an application-linked message to candidate (PRD Section 25).
     """
-    permission_classes = (permissions.IsAuthenticated,)
+    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsAdminRole)
 
     def post(self, request, pk):
         try:
-            app = Application.objects.get(pk=pk)
+            app = _recruiter_applications(request.user).get(pk=pk)
         except Application.DoesNotExist:
             return Response({"detail": "Application not found."}, status=status.HTTP_404_NOT_FOUND)
 
@@ -5640,13 +5650,6 @@ class RecruiterDashboardView(APIView):
             cand = app.candidate
             full_name = cand.full_name if cand else "Candidate"
             initials = full_name[:1].upper() if full_name else "C"
-            id_num = app.id or 7
-            match_score = 82 + ((id_num * 7) % 15)
-            if app.status in ['SHORTLISTED', 'SELECTED']:
-                match_score = max(match_score, 90)
-            elif app.status == 'REJECTED':
-                match_score = 55 + ((id_num * 3) % 12)
-
             recent_apps_list.append({
                 "id": str(app.id),
                 "candidate_name": full_name,
@@ -5654,7 +5657,7 @@ class RecruiterDashboardView(APIView):
                 "job_title": app.job.title if app.job else "Role",
                 "status": app.status,
                 "applied_at": app.applied_at.isoformat() if app.applied_at else None,
-                "match_score": match_score
+                "match_score": calculate_match_score(app.job, cand) if cand and app.job else None
             })
 
         # Interviews Today / Upcoming (within today/next 24h)

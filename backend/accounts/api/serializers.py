@@ -2102,6 +2102,7 @@ class JobReviewQueueSerializer(serializers.ModelSerializer):
             'work_mode_info',
             'locations',
             'skills',
+            'screening_questions',
             'review_history',
             'latest_review',
         )
@@ -2680,6 +2681,8 @@ class CandidateApplicationSubmitSerializer(serializers.Serializer):
     application_type = serializers.CharField(required=False, default='PROFILE_RESUME')
     phone_number = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     candidate_note = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    current_ctc = serializers.CharField(required=False, allow_blank=True, max_length=30)
+    notice_period = serializers.CharField(required=False, allow_blank=True, max_length=30)
 
     def validate(self, attrs):
         job_id = attrs.get('job_id')

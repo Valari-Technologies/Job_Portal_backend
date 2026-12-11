@@ -14,6 +14,7 @@ from rest_framework.views import APIView
 
 from ..models import Department, EmploymentType, Job, JobCategory, WorkMode
 from ..services.audit_service import log_audit_event
+from ..services.screening import clean_questions
 from .permissions import IsHRRole
 from .views import (
     _set_job_employment_type, _set_job_location, _set_job_skills,
@@ -96,6 +97,7 @@ def _form_data(job):
         "degree": degree,
         "benefits": benefits,
         "deadline": job.application_deadline.isoformat() if job.application_deadline else '',
+        "screeningQuestions": job.screening_questions or [],
     }
 
 
@@ -129,6 +131,13 @@ def _apply_form(job, data):
             return 'Minimum cannot be negative or more than the maximum.'
     if deadline and deadline < timezone.now().date() and not is_draft:
         return 'Deadline cannot be before today.'
+
+    # Left alone when the client does not send them.
+    if 'screeningQuestions' in data:
+        questions, problem = clean_questions(data.get('screeningQuestions'))
+        if problem:
+            return problem
+        job.screening_questions = questions
 
     job.title = text('title')
     job.description = text('description')

@@ -9,6 +9,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from .match_score import calculate_match_score, match_details
+from .screening import screening_summary
 
 IST = ZoneInfo('Asia/Kolkata')
 
@@ -30,6 +31,10 @@ COLUMNS = (
     ('Experience (Yrs)', 17),
     ('Education', 34),
     ('Applied On', 15),
+    ('Current CTC', 15),
+    ('Notice Period', 15),
+    ('Screening Match', 17),
+    ('Screening Answers', 46),
     ('Candidate Remarks', 34),
     ('Internal Notes', 44),
 )
@@ -100,6 +105,7 @@ def _row(number, app):
         f"{note.created_at.astimezone(IST):%d %b %Y}: {note.text}"
         for note in app.recruiter_notes.all()
     )
+    summary = screening_summary(app.screening_answers)
     return (
         number,
         profile.full_name or user.get_full_name() or user.username,
@@ -115,6 +121,11 @@ def _row(number, app):
         _experience_years(profile),
         _education(profile),
         app.applied_at.astimezone(IST).strftime('%d %b %Y'),
+        app.current_ctc or '-',
+        app.notice_period or '-',
+        f"{summary['matched']} of {summary['total']}" if summary else '-',
+        '\n'.join(f"{item['question']}: {item['answer'].title() if item['type'] == 'YES_NO' else item['answer']}"
+                  for item in app.screening_answers or []),
         app.remarks or '',
         notes,
     )
@@ -153,7 +164,7 @@ def build_applications_workbook(applications, company_name=''):
         sheet.column_dimensions[get_column_letter(index)].width = width
     sheet.row_dimensions[header_row].height = 26
 
-    centred = {'S.No', 'Status', 'Match %', 'Experience (Yrs)', 'Applied On'}
+    centred = {'S.No', 'Status', 'Match %', 'Experience (Yrs)', 'Applied On', 'Screening Match'}
     for number, app in enumerate(applications, start=1):
         row = header_row + number
         for index, value in enumerate(_row(number, app), start=1):

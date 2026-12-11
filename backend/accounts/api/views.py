@@ -17,6 +17,7 @@ from ..models import (
 from ..services.audit_service import log_audit_event
 from ..services.profile_completion import calculate_candidate_profile_completion
 from ..services.match_score import calculate_match_score, match_details
+from ..services.screening import clean_questions, evaluate_answers, public_questions, screening_summary
 from ..services.resume_links import is_valid_resume_key, resume_file_url
 from django.http import HttpResponse
 from django.utils.decorators import method_decorator
@@ -3853,6 +3854,17 @@ class CandidateApplicationListView(generics.ListAPIView):
 
         candidate_profile = request.user.candidate_profile
 
+        screening_answers = []
+        if job.screening_questions:
+            screening_answers, problem = evaluate_answers(
+                job.screening_questions, request.data.get('screening_answers'),
+            )
+            if problem:
+                return Response(
+                    {"detail": problem, "screening_questions": public_questions(job.screening_questions)},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
         # Candidate profile completion is optional per PRD Section 7, 9, 23 & 24.
         # Professional jobs require a resume; Simple Local jobs require basic contact/phone.
 
@@ -3870,7 +3882,10 @@ class CandidateApplicationListView(generics.ListAPIView):
                 resume=resume_obj,
                 application_type=app_type,
                 status=Application.Status.APPLIED,
-                remarks=candidate_note
+                remarks=candidate_note,
+                screening_answers=screening_answers,
+                current_ctc=serializer.validated_data.get('current_ctc', ''),
+                notice_period=serializer.validated_data.get('notice_period', '')
             )
 
             # Create initial status history entry and activity audit
@@ -4285,6 +4300,10 @@ class RecruiterApplicationListView(APIView):
                 "job_id": str(app.job_id),
                 "status": app.status,
                 "match_score": calculate_match_score(app.job, c_profile) if c_profile else None,
+                "current_ctc": app.current_ctc,
+                "notice_period": app.notice_period,
+                "screening_answers": app.screening_answers or [],
+                "screening_summary": screening_summary(app.screening_answers),
                 "match_details": match_details(app.job, c_profile) if c_profile else None,
                 "recruiter_notes": [application_note_data(n) for n in app.recruiter_notes.all()],
                 "applied_at": app.applied_at.isoformat(),
@@ -4965,6 +4984,9 @@ class RecruiterJobListView(APIView):
         title = str(data.get('title') or '').strip()
         if not title:
             return Response({"detail": "Job title is required."}, status=status.HTTP_400_BAD_REQUEST)
+        screening, screening_error = clean_questions(data.get('screeningQuestions'))
+        if screening_error:
+            return Response({"detail": screening_error}, status=status.HTTP_400_BAD_REQUEST)
         desc = data.get('description', '').strip() or f'{title} role at {hr_profile.company_name}'
 
         # 1. Department (ERD FK -> departments.id)
@@ -5071,6 +5093,7 @@ class RecruiterJobListView(APIView):
             responsibilities=responsibilities_text,
             requirements=requirements_text,
             status=initial_status,
+            screening_questions=screening,
             plan_id='' if is_draft_request else credit_state['plan_data'].get('id', ''),
         )
 

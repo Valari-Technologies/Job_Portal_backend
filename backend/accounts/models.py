@@ -908,6 +908,8 @@ class Job(models.Model):
         null=True
     )
     # The posting plan whose credit paid for this job, and the last day that plan lists it.
+    # [{id, text, type, expected}]; see services/screening.py
+    screening_questions = models.JSONField(default=list, blank=True)
     plan_id = models.CharField(max_length=20, blank=True, default='')
     listing_ends_on = models.DateField(
         blank=True,
@@ -1010,6 +1012,11 @@ class Application(models.Model):
         null=True,
         related_name="applications"
     )
+    # As typed by the candidate when applying; both optional.
+    current_ctc = models.CharField(max_length=30, blank=True, default='')
+    notice_period = models.CharField(max_length=30, blank=True, default='')
+    # The candidate's answers, with the questions as they were asked.
+    screening_answers = models.JSONField(default=list, blank=True)
     application_type = models.CharField(
         max_length=50,
         blank=True,

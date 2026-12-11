@@ -1,5 +1,6 @@
 import re
 import base64
+from django.contrib.auth.models import update_last_login
 from io import BytesIO
 
 from rest_framework import serializers
@@ -16,6 +17,7 @@ from ..models import (
     Notification, JobReport, Application, ApplicationStatusHistory, ApplicationMessage,
     Interview, SavedJob, JobRecommendation, CandidateActivity
 )
+from ..services.resume_links import resume_file_url
 from ..services.audit_service import log_audit_event
 
 User = get_user_model()
@@ -128,6 +130,9 @@ def resolve_user_photo(user, request=None):
 
     return None
 
+
+from ..services import two_factor
+from ..services.plan_perks import is_featured
 
 class UserSerializer(serializers.ModelSerializer):
     class Meta:
@@ -339,11 +344,16 @@ class ResumeSerializer(serializers.ModelSerializer):
             'updated_at'
         )
 
+    def to_representation(self, instance):
+        # file_path is for uploading; reading it back gives the same checked link.
+        data = super().to_representation(instance)
+        data['file_path'] = data['file_url']
+        return data
+
     def get_file_url(self, obj):
         request = self.context.get('request')
         if obj.pk and (obj.file_data or obj.file_path):
-            rel = f"/accounts/candidate/resumes/{obj.pk}/file/"
-            return request.build_absolute_uri(rel) if request else rel
+            return resume_file_url(obj, request)
         if obj.file_url:
             return obj.file_url
         if obj.file_path:
@@ -1142,6 +1152,31 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
                 )
                 raise serializers.ValidationError({"detail": "Access denied. Candidate and HR users must log in at /login."})
 
+        # Second step for accounts with two-factor authentication.
+        if two_factor.is_enabled(self.user):
+            request = self.context.get('request')
+            code = request.data.get('otp') if request else None
+            if not code:
+                raise serializers.ValidationError({
+                    "detail": "Enter the 6-digit code from your authenticator app.",
+                    "code": "OTP_REQUIRED",
+                })
+            problem = two_factor.check_code(self.user, code)
+            if problem:
+                log_audit_event(
+                    actor=self.user,
+                    actor_email=email,
+                    action='LOGIN_FAILED',
+                    target_type='User',
+                    target_id=self.user.id,
+                    target_repr=email,
+                    outcome='FAILED',
+                    description=f"Failed login attempt for {email}: wrong two-factor code",
+                    request=request
+                )
+                raise serializers.ValidationError({"detail": problem, "code": "OTP_REQUIRED"})
+
+        update_last_login(None, self.user)
         log_audit_event(
             actor=self.user,
             action='LOGIN_SUCCESS',
@@ -1236,6 +1271,11 @@ class GoogleLoginSerializer(serializers.Serializer):
 
         if not user.is_active or user.status != User.Status.ACTIVE:
             raise serializers.ValidationError({"detail": "User account is inactive or suspended."})
+
+        if two_factor.is_enabled(user):
+            raise serializers.ValidationError({
+                "detail": "This account has two-factor authentication on. Sign in with email and password."
+            })
 
         refresh = CustomTokenObtainPairSerializer.get_token(user)
 
@@ -1703,8 +1743,7 @@ class CandidateUserSerializer(serializers.ModelSerializer):
             for r in db_resumes:
                 file_url = ''
                 if r.pk and (r.file_data or r.file_path):
-                    rel = f"/accounts/candidate/resumes/{r.pk}/file/"
-                    file_url = request.build_absolute_uri(rel) if request else rel
+                    file_url = resume_file_url(r, request)
                 elif r.file_url:
                     file_url = r.file_url
                 resume_list.append({
@@ -1755,7 +1794,6 @@ class EmployerUserSerializer(serializers.ModelSerializer):
     company_description = serializers.CharField(source='hr_profile.company_description', read_only=True)
     company_logo = serializers.SerializerMethodField()
     profile_photo = serializers.SerializerMethodField()
-    location_details = serializers.SerializerMethodField()
     designation = serializers.CharField(source='hr_profile.designation', read_only=True)
     verification_status = serializers.CharField(source='hr_profile.verification_status', read_only=True)
     trust_level = serializers.CharField(source='hr_profile.trust_level', read_only=True)
@@ -2338,6 +2376,7 @@ class CandidateJobSerializer(serializers.ModelSerializer):
     is_saved = serializers.SerializerMethodField()
     is_applied = serializers.SerializerMethodField()
     is_expired = serializers.SerializerMethodField()
+    is_featured = serializers.SerializerMethodField()
 
     class Meta:
         model = Job
@@ -2373,9 +2412,13 @@ class CandidateJobSerializer(serializers.ModelSerializer):
             'is_saved',
             'is_applied',
             'is_expired',
+            'is_featured',
             'published_at',
             'created_at',
         )
+
+    def get_is_featured(self, obj):
+        return is_featured(obj.plan_id)
 
     def get_company_name(self, obj):
         return obj.hr.company_name if (obj.hr and obj.hr.company_name) else 'Employer'

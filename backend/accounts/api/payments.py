@@ -29,26 +29,30 @@ logger = logging.getLogger(__name__)
 RAZORPAY_API = "https://api.razorpay.com/v1"
 INDIA_TIME = dt_timezone(timedelta(hours=5, minutes=30))
 
-# Keep in step with getPostingPlans() in the frontend. These prices are what is charged.
+# The only list of plans: the frontend reads it from PostingPlansView.
 PLANS = {
     "basic": {
-        "name": "Basic Plan", "price": 1, "duration_days": 30,
+        "name": "Basic", "price": 1, "duration_days": 30,
         "credits": 8, "credits_per_job": 4,
-        "features": ["8 Job Credits", "4 credits per job", "7 days listing", "Standard search visibility"],
+        "features": ["8 Job Posting Credits included", "4 credits per job posting",
+                     "7 days active listing per job", "Standard search visibility",
+                     "Candidate Profile & Resume access"],
     },
     "professional": {
-        "name": "Professional Plan", "price": 2, "duration_days": 30,
-        "credits": 8, "credits_per_job": 2,
-        "features": ["8 Job Credits", "2 credits per job", "30 days listing", "Featured listing tag",
-                     "Social network sharing"],
+        "name": "Professional", "price": 2, "duration_days": 30,
+        "credits": 8, "credits_per_job": 2, "recommended": True,
+        "features": ["8 Job Posting Credits included", "2 credits per job posting",
+                     "30 days active listing per job", "Featured listing tag",
+                     "Priority candidate search placement", "Social network sharing"],
     },
     "premium": {
-        "name": "Premium Plan", "price": 3, "duration_days": 60,
+        "name": "Premium", "price": 3, "duration_days": 60,
         "credits": 10, "credits_per_job": 2,
-        "features": ["10 Job Credits", "2 credits per job", "60 days listing", "Top of search placement",
-                     "Email blast to matching candidates", "Dedicated account support"],
+        "features": ["10 Job Posting Credits included", "2 credits per job posting",
+                     "60 days active listing per job", "Top of search placement"],
     },
 }
+
 
 METHODS = {
     "upi": ("UPI", "UPI Payment"),
@@ -228,6 +232,17 @@ def _payment_matches(order, payment):
         and payment.get("amount") == order.amount_paise
         and payment.get("currency") == "INR"
     )
+
+
+class PostingPlansView(APIView):
+    permission_classes = (permissions.IsAuthenticated,)
+
+    def get(self, request):
+        return Response([
+            {"id": plan_id, "formatted_price": f"₹ {plan['price']}", "is_free": False,
+             "recommended": False, **plan}
+            for plan_id, plan in PLANS.items()
+        ])
 
 
 class RazorpayCreateOrderView(APIView):

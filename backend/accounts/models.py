@@ -2,6 +2,7 @@ from django.db import models, transaction
 from django.contrib.auth.models import AbstractUser, UserManager
 from django.db.models.signals import post_save
 from django.dispatch import receiver
+from .services.plan_perks import apply_listing_window
 
 
 class Role(models.Model):
@@ -906,6 +907,12 @@ class Job(models.Model):
         blank=True,
         null=True
     )
+    # The posting plan whose credit paid for this job, and the last day that plan lists it.
+    plan_id = models.CharField(max_length=20, blank=True, default='')
+    listing_ends_on = models.DateField(
+        blank=True,
+        null=True
+    )
     created_at = models.DateTimeField(
         auto_now_add=True
     )
@@ -915,6 +922,12 @@ class Job(models.Model):
 
     class Meta:
         ordering = ('-created_at',)
+
+    def save(self, *args, **kwargs):
+        changed = apply_listing_window(self)
+        if changed and kwargs.get('update_fields') is not None:
+            kwargs['update_fields'] = list(kwargs['update_fields']) + changed
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"{self.title} ({self.status})"
@@ -1020,6 +1033,34 @@ class Application(models.Model):
 
     def __str__(self):
         return f"{self.candidate.user.username} -> {self.job.title} ({self.status})"
+
+
+class ApplicationNote(models.Model):
+    """
+    A recruiter's private note on an application. Kept apart from the status
+    history, which the candidate can read.
+    """
+
+    application = models.ForeignKey(
+        Application,
+        on_delete=models.CASCADE,
+        related_name="recruiter_notes"
+    )
+    author = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        related_name="application_notes",
+        blank=True,
+        null=True
+    )
+    text = models.TextField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ('created_at', 'id')
+
+    def __str__(self):
+        return f"Note on application #{self.application_id}"
 
 
 class ApplicationActivity(models.Model):
@@ -1417,3 +1458,17 @@ class PaymentOrder(models.Model):
 
     def __str__(self):
         return f"{self.invoice_number} {self.plan_name} ({self.status})"
+
+
+class TwoFactor(models.Model):
+    """A user's authenticator-app key. It is in force only once enabled_at is set."""
+    user = models.OneToOneField(User, on_delete=models.CASCADE, related_name="two_factor")
+    secret = models.CharField(max_length=64)
+    enabled_at = models.DateTimeField(blank=True, null=True)
+    backup_codes = models.JSONField(blank=True, default=list)
+    last_step = models.BigIntegerField(default=0)
+    failures = models.PositiveIntegerField(default=0)
+    locked_until = models.DateTimeField(blank=True, null=True)
+
+    class Meta:
+        db_table = "two_factor"

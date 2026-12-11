@@ -3,18 +3,21 @@ import operator
 import os
 from django.utils import timezone
 from datetime import timedelta
+from django.db import models
+from ..services.plan_perks import PERKS, is_featured
 from rest_framework.pagination import PageNumberPagination
 from django.db import transaction
 from ..models import (
     HRProfile, Location, CandidateProfile, AdminProfile, AuditEvent,
     EmployerVerification, EmployerTrust, Job, JobReview, JobCategory, Skill, Notification, JobReport,
     Education, Experience, Resume, CandidateSkill, SavedJob, Application, ApplicationStatusHistory,
-    ApplicationMessage, Interview, CandidateActivity, JobRecommendation, WorkMode, ApplicationActivity,
+    ApplicationMessage, ApplicationNote, Interview, CandidateActivity, JobRecommendation, WorkMode, ApplicationActivity,
     Department, JobLocation, JobSkill, JobEmploymentType, EmploymentType
 )
 from ..services.audit_service import log_audit_event
 from ..services.profile_completion import calculate_candidate_profile_completion
-from ..services.match_score import calculate_match_score
+from ..services.match_score import calculate_match_score, match_details
+from ..services.resume_links import is_valid_resume_key, resume_file_url
 from django.http import HttpResponse
 from django.utils.decorators import method_decorator
 from django.views.decorators.clickjacking import xframe_options_exempt
@@ -49,6 +52,7 @@ from .serializers import (
     ResumeSerializer,
     CandidateSkillSerializer,
     UserProfileUpdateSerializer,
+    UserSerializer,
     LocationSerializer,
     EmployerUserSerializer,
     CandidateUserSerializer,
@@ -469,13 +473,7 @@ class UserProfileView(generics.RetrieveUpdateAPIView):
     """
     API endpoint to retrieve or update the authenticated user's profile.
     """
-    serializer_class = UserProfileUpdateSerializer,
-    LocationSerializer,
-    EmployerUserSerializer,
-    CandidateUserSerializer,
-    EmployerProfileSerializer,
-    PasswordResetRequestSerializer,
-    PasswordResetConfirmSerializer
+    serializer_class = UserProfileUpdateSerializer
     permission_classes = (permissions.IsAuthenticated,)
 
     def get_object(self):
@@ -680,6 +678,10 @@ class CurrentUserMeView(APIView):
             "status": user.status,
             "phone_number": user.phone_number,
             "profile_photo": resolve_user_photo(user, request),
+            "first_name": user.first_name,
+            "last_name": user.last_name,
+            "last_login": user.last_login,
+            "date_joined": user.date_joined,
         }
 
         if user.role == User.Role.HR:
@@ -704,6 +706,13 @@ class CurrentUserMeView(APIView):
 
         return Response(data, status=status.HTTP_200_OK)
 
+    def patch(self, request):
+        """Change your own name and mobile number. Nothing else can be set here."""
+        allowed = {k: request.data[k] for k in ('first_name', 'last_name', 'phone_number') if k in request.data}
+        serializer = UserSerializer(request.user, data=allowed, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return self.get(request)
 
 
 
@@ -1428,6 +1437,12 @@ class AuditEventListView(generics.ListAPIView):
         return queryset
 
 
+def _admin_mfa_status():
+    admins = User.objects.filter(role__in=[User.Role.ADMIN, User.Role.SUPER_ADMIN], is_active=True)
+    on = admins.filter(two_factor__enabled_at__isnull=False).count()
+    return f"Authenticator app: on for {on} of {admins.count()} admins"
+
+
 class SecurityPostureView(APIView):
     """
     Returns verified facts and counts for Security Posture.
@@ -1477,7 +1492,7 @@ class SecurityPostureView(APIView):
                 'access_token_lifetime': '5 minutes',
                 'refresh_token_lifetime': '1 day',
                 'session_revocation': 'Stateless JWT (Not configured)',
-                'mfa_status': 'Not configured',
+                'mfa_status': _admin_mfa_status(),
                 'intrusion_alerts': 'Not configured',
             },
             'failed_logins_24h': failed_logins_24h,
@@ -2158,14 +2173,28 @@ class EmployerJobSubmitView(APIView):
                 status=status.HTTP_403_FORBIDDEN
             )
 
-        credit_err, credit_state = _validate_recruiter_posting_credits(hr_profile)
-        if credit_err is not None:
-            return credit_err
-
         try:
             job = Job.objects.get(pk=job_id, hr=hr_profile)
         except Job.DoesNotExist:
             return Response({"detail": "Job not found or access denied."}, status=status.HTTP_404_NOT_FOUND)
+
+        if job.status not in (Job.Status.DRAFT, Job.Status.REJECTED):
+            return Response(
+                {"detail": "Only a draft or rejected job can be submitted."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        if job.application_deadline and job.application_deadline < timezone.now().date():
+            return Response(
+                {"detail": "The application deadline has passed. Edit the job and set a new one."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        # A rejected job has already used its credit; a draft has not.
+        if job.status == Job.Status.DRAFT:
+            credit_err, credit_state = _validate_recruiter_posting_credits(hr_profile)
+            if credit_err is not None:
+                return credit_err
+            job.plan_id = credit_state['plan_data'].get('id', '')
 
         # Validate required job fields
         missing_fields = []
@@ -2183,8 +2212,7 @@ class EmployerJobSubmitView(APIView):
         with transaction.atomic():
             if hr_profile.trust_level in ['TRUSTED', 'HIGH']:
                 job.status = Job.Status.PUBLISHED
-                job.is_approved = True
-                job.posted_at = timezone.now()
+                job.published_at = timezone.now()
             else:
                 job.status = Job.Status.PENDING_REVIEW
             job.save()
@@ -3509,9 +3537,16 @@ class CandidateResumeFileView(APIView):
     Serve resume file directly from PostgreSQL (file_data) with disk fallback,
     exempt from X-Frame-Options so cross-origin iframe previews work cleanly.
     """
+    # No login token reaches an <iframe>; the signed key in the link is the check.
     permission_classes = (permissions.AllowAny,)
 
     def get(self, request, pk):
+        if not is_valid_resume_key(request.query_params.get('key'), pk):
+            return Response(
+                {"detail": "This resume link is invalid or has expired. Please reload the page."},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
         try:
             resume = Resume.objects.get(pk=pk)
         except Resume.DoesNotExist:
@@ -3564,7 +3599,12 @@ class CandidateJobListView(generics.ListAPIView):
             'hr', 'category', 'work_mode'
         ).prefetch_related(
             'job_locations', 'job_locations__location', 'job_skills', 'job_skills__skill'
-        ).order_by('-published_at', '-created_at')
+        ).annotate(
+            plan_rank=models.Case(
+                *[models.When(plan_id=plan_id, then=perks['search_rank']) for plan_id, perks in PERKS.items()],
+                default=0, output_field=models.IntegerField(),
+            )
+        ).order_by('-plan_rank', '-published_at', '-created_at')
 
         # Check if requested tab is for-you and user has recommendations
         user = self.request.user
@@ -3580,7 +3620,7 @@ class CandidateJobListView(generics.ListAPIView):
                 ordering_cases = [models.When(id=j_id, then=pos) for pos, j_id in enumerate(rec_job_ids)]
                 queryset = queryset.annotate(
                     rec_order=models.Case(*ordering_cases, default=999, output_field=models.IntegerField())
-                ).order_by('rec_order', '-published_at')
+                ).order_by('rec_order', '-plan_rank', '-published_at')
 
         # Filter search query
         search_query = self.request.query_params.get('search', '').strip()
@@ -4111,6 +4151,16 @@ class PublicCompanyListView(APIView):
             })
         return Response(data, status=status.HTTP_200_OK)
 
+def application_note_data(note):
+    author = note.author
+    return {
+        "id": note.id,
+        "text": note.text,
+        "date": note.created_at.isoformat(),
+        "author": (author.get_full_name() or author.username) if author else "",
+    }
+
+
 def _recruiter_applications(user):
     """
     Applications this user may see or change: an HR gets only those for their
@@ -4138,7 +4188,8 @@ class RecruiterApplicationListView(APIView):
             'job', 'job__hr', 'candidate', 'candidate__user', 'resume'
         ).prefetch_related(
             'interviews', 'messages', 'candidate__experiences', 'candidate__educations',
-            'candidate__candidate_skills__skill', 'job__job_skills__skill', 'job__job_locations__location'
+            'candidate__candidate_skills__skill', 'job__job_skills__skill', 'job__job_locations__location',
+            'recruiter_notes__author'
         ).order_by('-applied_at')
 
         # Optional filters
@@ -4167,11 +4218,8 @@ class RecruiterApplicationListView(APIView):
             if app.resume:
                 resume_id = app.resume.id
                 resume_name = app.resume.file_name or 'Candidate_Resume.pdf'
-                if app.resume.file_path:
-                    try:
-                        resume_url = request.build_absolute_uri(app.resume.file_path.url)
-                    except Exception:
-                        resume_url = f"http://127.0.0.1:8000/media/{app.resume.file_path}"
+                if app.resume.file_data or app.resume.file_path:
+                    resume_url = resume_file_url(app.resume, request)
             elif c_profile:
                 def_res = c_profile.resumes.filter(is_default=True).first() or c_profile.resumes.first()
                 if def_res:
@@ -4182,11 +4230,8 @@ class RecruiterApplicationListView(APIView):
                         pass
                     resume_id = def_res.id
                     resume_name = def_res.file_name or 'Candidate_Resume.pdf'
-                    if def_res.file_path:
-                        try:
-                            resume_url = request.build_absolute_uri(def_res.file_path.url)
-                        except Exception:
-                            resume_url = f"http://127.0.0.1:8000/media/{def_res.file_path}"
+                    if def_res.file_data or def_res.file_path:
+                        resume_url = resume_file_url(def_res, request)
 
             # Skills - strictly live skills from DB or candidate extra_data
             skill_names = [cs.skill.name for cs in c_profile.candidate_skills.all() if hasattr(cs, 'skill') and cs.skill] if c_profile else []
@@ -4240,6 +4285,8 @@ class RecruiterApplicationListView(APIView):
                 "job_id": str(app.job_id),
                 "status": app.status,
                 "match_score": calculate_match_score(app.job, c_profile) if c_profile else None,
+                "match_details": match_details(app.job, c_profile) if c_profile else None,
+                "recruiter_notes": [application_note_data(n) for n in app.recruiter_notes.all()],
                 "applied_at": app.applied_at.isoformat(),
                 "applied_time": app.applied_at.strftime('%b %d, %Y'),
                 "candidate_note": app.remarks or '',
@@ -4251,7 +4298,7 @@ class RecruiterApplicationListView(APIView):
                     "id": str(app.job.id),
                     "title": app.job.title,
                     "company_name": app.job.hr.company_name if (app.job.hr and app.job.hr.company_name) else "Company",
-                    "location": f"{app.job.location.name}" if getattr(app.job, 'location', None) and app.job.location else "Tambaram, Chennai, Tamil Nadu",
+                    "location": ", ".join(jl.location.name for jl in app.job.job_locations.all()),
                     "work_mode": app.job.work_mode.name if app.job.work_mode else "On-site"
                 },
                 "candidate": {
@@ -4271,14 +4318,58 @@ class RecruiterApplicationListView(APIView):
                 }
             })
 
+        hired = list(_recruiter_applications(request.user).filter(status='SELECTED'))
         return Response({
             "metrics": {
                 "total_active": len([r for r in results if r["status"] not in ['REJECTED', 'WITHDRAWN']]),
-                "conversion_rate": 100 if results else 0,
-                "average_time_to_hire_days": 5
+                "conversion_rate": round(100 * len(hired) / len(results)) if results else 0,
+                "average_time_to_hire_days": (
+                    round(sum((a.updated_at - a.applied_at).total_seconds() for a in hired) / len(hired) / 86400) if hired else None
+                )
             },
             "applications": results
         }, status=status.HTTP_200_OK)
+
+
+def _change_application_status(app, new_status, user):
+    """Set the status, record the history and notify the candidate."""
+    with transaction.atomic():
+        old_status = app.status
+        app.status = new_status
+        if new_status == 'UNDER_REVIEW':
+            app.reviewed_at = timezone.now()
+        app.save()
+
+        remarks = f"Status changed from {old_status} to {new_status} by employer."
+        ApplicationStatusHistory.objects.create(
+            application=app,
+            status=new_status,
+            changed_by=user,
+            notes=remarks
+        )
+        act_map = {
+            'UNDER_REVIEW': ApplicationActivity.Action.REVIEWED,
+            'SHORTLISTED': ApplicationActivity.Action.REVIEWED,
+            'ACCEPTED': ApplicationActivity.Action.ACCEPTED,
+            'REJECTED': ApplicationActivity.Action.REJECTED,
+        }
+        ApplicationActivity.objects.create(
+            application=app,
+            performed_by=user,
+            action=act_map.get(new_status, ApplicationActivity.Action.REVIEWED),
+            remarks=remarks
+        )
+
+        # Notify Candidate
+        if app.candidate and app.candidate.user:
+            Notification.objects.create(
+                user=app.candidate.user,
+                notification_type=f'APPLICATION_{new_status}',
+                title=f"Application Update: {app.job.title}",
+                message=f"Your application status for '{app.job.title}' at {app.job.hr.company_name if app.job.hr else 'Employer'} has been updated to {new_status.replace('_', ' ').title()}.",
+                reference_type='Application',
+                reference_id=app.id
+            )
 
 
 class RecruiterApplicationStatusUpdateView(APIView):
@@ -4297,53 +4388,17 @@ class RecruiterApplicationStatusUpdateView(APIView):
         new_status = request.data.get('status')
         if new_status == 'VIEWED':
             new_status = 'UNDER_REVIEW'
-        note = request.data.get('note', '')
 
         if not new_status or new_status not in Application.Status.values:
             return Response({"detail": f"Invalid status: {new_status}"}, status=status.HTTP_400_BAD_REQUEST)
 
-        with transaction.atomic():
-            old_status = app.status
-            app.status = new_status
-            if new_status in ['VIEWED', 'UNDER_REVIEW']:
-                app.reviewed_at = timezone.now()
-            app.save()
-
-            ApplicationStatusHistory.objects.create(
-                application=app,
-                status=new_status,
-                changed_by=request.user,
-                notes=note or f"Status changed from {old_status} to {new_status} by employer."
-            )
-            act_map = {
-                'UNDER_REVIEW': ApplicationActivity.Action.REVIEWED,
-                'SHORTLISTED': ApplicationActivity.Action.REVIEWED,
-                'ACCEPTED': ApplicationActivity.Action.ACCEPTED,
-                'REJECTED': ApplicationActivity.Action.REJECTED,
-            }
-            ApplicationActivity.objects.create(
-                application=app,
-                performed_by=request.user,
-                action=act_map.get(new_status, ApplicationActivity.Action.REVIEWED),
-                remarks=note or f"Status changed from {old_status} to {new_status} by employer."
-            )
-
-            # Notify Candidate
-            if app.candidate and app.candidate.user:
-                Notification.objects.create(
-                    user=app.candidate.user,
-                    notification_type=f'APPLICATION_{new_status}',
-                    title=f"Application Update: {app.job.title}",
-                    message=f"Your application status for '{app.job.title}' at {app.job.hr.company_name if app.job.hr else 'Employer'} has been updated to {new_status.replace('_', ' ').title()}.",
-                    reference_type='Application',
-                    reference_id=app.id
-                )
+        _change_application_status(app, new_status, request.user)
 
         from .email_utils import send_application_lifecycle_email
         send_application_lifecycle_email(
             app,
             'STATUS_UPDATED',
-            extra={'status': new_status, 'note': note},
+            extra={'status': new_status},
             request=request,
         )
 
@@ -4525,7 +4580,7 @@ class RecruiterInterviewListView(APIView):
                 },
                 "interview_type": inv.interview_type,
                 "scheduled_date": inv.scheduled_date.isoformat() if inv.scheduled_date else "",
-                "scheduled_time": inv.scheduled_time.strftime("%I:%M %p") if inv.scheduled_time else "10:00 AM",
+                "scheduled_time": inv.scheduled_time.strftime("%I:%M %p") if inv.scheduled_time else "",
                 "location": inv.location or "",
                 "meeting_link": inv.meeting_link or "",
                 "phone_number": inv.phone_number or "",
@@ -4762,6 +4817,79 @@ class RecruiterApplicationSendMessageView(APIView):
         }, status=status.HTTP_201_CREATED)
 
 
+def _set_job_location(job, data):
+    """
+    Attach the job's location, reusing catalog entries (activating inactive ones).
+    A location the HR typed that is not in the catalog is added to it.
+    """
+    state_str = (data.get('state') or 'Tamil Nadu').strip()
+    district_str = (data.get('district') or '').strip()
+    city_str = (data.get('city') or '').strip()
+    locality_str = (data.get('locality') or '').strip()
+
+    def _resolve_job_loc(name_val, loc_type, parent_obj=None):
+        if not name_val:
+            return None
+        existing = Location.objects.filter(
+            name__iexact=name_val, location_type=loc_type, parent=parent_obj
+        ).first()
+        if existing:
+            if not existing.is_active:
+                existing.is_active = True
+                existing.save(update_fields=['is_active'])
+            return existing
+        if parent_obj is None:
+            top_existing = Location.objects.filter(
+                name__iexact=name_val, location_type=loc_type, is_active=True
+            ).first()
+            if top_existing:
+                return top_existing
+        return Location.objects.create(
+            name=name_val,
+            location_type=loc_type,
+            parent=parent_obj,
+            is_active=True,
+        )
+
+    state_loc = _resolve_job_loc(state_str, Location.LocationType.STATE, None)
+    dist_loc = _resolve_job_loc(district_str, Location.LocationType.DISTRICT, state_loc)
+    city_loc = _resolve_job_loc(city_str, Location.LocationType.CITY, dist_loc or state_loc)
+    locality_loc = _resolve_job_loc(locality_str, Location.LocationType.LOCALITY, city_loc or dist_loc or state_loc)
+
+    target_loc = locality_loc or city_loc or dist_loc or state_loc
+    if target_loc:
+        JobLocation.objects.get_or_create(job=job, location=target_loc)
+
+
+def _set_job_skills(job, skills_input):
+    """
+    A skill new to the catalog is created inactive: it attaches to this job
+    without becoming an active master-catalog skill.
+    """
+    if not isinstance(skills_input, list):
+        return
+    for sk_item in skills_input:
+        sk_name = str(sk_item).strip()
+        if not sk_name:
+            continue
+        sk_obj = Skill.objects.filter(name__iexact=sk_name).first()
+        if not sk_obj:
+            sk_obj = Skill.objects.create(name=sk_name, is_active=False)
+        JobSkill.objects.get_or_create(job=job, skill=sk_obj, defaults={'is_required': True})
+
+
+def _set_job_employment_type(job, name):
+    name = (name or '').strip()
+    if not name:
+        return
+    clean = name.replace('-', '_').replace(' ', '_').upper()
+    obj = (
+        EmploymentType.objects.filter(Q(name__iexact=name) | Q(name__iexact=clean)).first()
+        or EmploymentType.objects.create(name=name, is_active=True)
+    )
+    JobEmploymentType.objects.get_or_create(job=job, employment_type=obj)
+
+
 class RecruiterJobListView(APIView):
     """
     List jobs created by the authenticated HR/Recruiter and allow posting new jobs
@@ -4792,25 +4920,26 @@ class RecruiterJobListView(APIView):
         for j in jobs:
             skills = [js.skill.name for js in j.job_skills.all()]
             loc_names = [jl.location.name for jl in j.job_locations.all()]
-            loc_str = ", ".join(loc_names) if loc_names else (j.hr.company_address or "Chennai, Tamil Nadu")
+            loc_str = ", ".join(loc_names) if loc_names else (j.hr.company_address or "")
             results.append({
                 "id": str(j.id),
                 "title": j.title,
                 "company_name": j.hr.company_name or "My Company",
                 "department": j.department.name if j.department else "",
-                "category": j.category.name if j.category else "Engineering",
-                "workMode": j.work_mode.name if j.work_mode else "On-site",
+                "category": j.category.name if j.category else "",
+                "workMode": j.work_mode.name if j.work_mode else "",
                 "employmentType": j.employment_type or "Full-time",
                 "location": loc_str,
-                "minExperience": str(j.experience_min or j.experience_required or 0),
-                "maxExperience": str(j.experience_max or (j.experience_required or 0) + 3),
-                "minSalary": str(int(j.salary_min)) if j.salary_min else "35000",
-                "maxSalary": str(int(j.salary_max)) if j.salary_max else "50000",
+                "minExperience": "" if j.experience_min is None else str(j.experience_min),
+                "maxExperience": "" if j.experience_max is None else str(j.experience_max),
+                "minSalary": str(int(j.salary_min)) if j.salary_min else "",
+                "maxSalary": str(int(j.salary_max)) if j.salary_max else "",
                 "salary_period": j.salary_period or "PER_MONTH",
                 "education": j.education_requirement or "",
                 "skills": skills,
                 "status": j.status,
                 "status_label": j.get_status_display(),
+                "can_share": j.status == Job.Status.PUBLISHED and is_featured(j.plan_id),
                 "deadline": j.application_deadline.isoformat() if j.application_deadline else "",
                 "application_type": j.application_type or "PROFILE_RESUME",
                 "description": j.description or "",
@@ -4833,7 +4962,9 @@ class RecruiterJobListView(APIView):
             if credit_err is not None:
                 return credit_err
 
-        title = data.get('title', '').strip() or 'Software Developer'
+        title = str(data.get('title') or '').strip()
+        if not title:
+            return Response({"detail": "Job title is required."}, status=status.HTTP_400_BAD_REQUEST)
         desc = data.get('description', '').strip() or f'{title} role at {hr_profile.company_name}'
 
         # 1. Department (ERD FK -> departments.id)
@@ -4928,78 +5059,24 @@ class RecruiterJobListView(APIView):
             category=category_obj,
             work_mode=work_mode_obj,
             employment_type=emp_type_str,
-            experience_min=int(data.get('minExperience', 0) or 0),
-            experience_max=int(data.get('maxExperience', 3) or 3),
+            experience_min=int(data['minExperience']) if data.get('minExperience') not in (None, '') else None,
+            experience_max=int(data['maxExperience']) if data.get('maxExperience') not in (None, '') else None,
             experience_required=int(data.get('minExperience', 0) or 0),
-            salary_min=float(data.get('minSalary', 30000) or 30000),
-            salary_max=float(data.get('maxSalary', 50000) or 50000),
+            salary_min=float(data['minSalary']) if data.get('minSalary') not in (None, '') else None,
+            salary_max=float(data['maxSalary']) if data.get('maxSalary') not in (None, '') else None,
             salary_period=data.get('salary_period') or data.get('salaryType') or 'PER_MONTH',
             application_type=app_type_val,
             application_deadline=deadline_val,
             education_requirement=edu_req,
             responsibilities=responsibilities_text,
             requirements=requirements_text,
-            status=initial_status
+            status=initial_status,
+            plan_id='' if is_draft_request else credit_state['plan_data'].get('id', ''),
         )
 
-        # 11. Location Hierarchy & JobLocation (ERD Section 6 & 4)
-        # Attach existing Catalog locations when present (activating if previously inactive);
-        # if HR typed a new location not in the catalog, create it with is_active=True so it
-        # stores in Super Admin's live Catalog -> Locations list with accurate hierarchy.
-        state_str = (data.get('state') or 'Tamil Nadu').strip()
-        district_str = (data.get('district') or '').strip()
-        city_str = (data.get('city') or '').strip()
-        locality_str = (data.get('locality') or '').strip()
-
-        def _resolve_job_loc(name_val, loc_type, parent_obj=None):
-            if not name_val:
-                return None
-            existing = Location.objects.filter(
-                name__iexact=name_val, location_type=loc_type, parent=parent_obj
-            ).first()
-            if existing:
-                if not existing.is_active:
-                    existing.is_active = True
-                    existing.save(update_fields=['is_active'])
-                return existing
-            if parent_obj is None:
-                top_existing = Location.objects.filter(
-                    name__iexact=name_val, location_type=loc_type, is_active=True
-                ).first()
-                if top_existing:
-                    return top_existing
-            return Location.objects.create(
-                name=name_val,
-                location_type=loc_type,
-                parent=parent_obj,
-                is_active=True,
-            )
-
-        state_loc = _resolve_job_loc(state_str, Location.LocationType.STATE, None)
-        dist_loc = _resolve_job_loc(district_str, Location.LocationType.DISTRICT, state_loc)
-        city_loc = _resolve_job_loc(city_str, Location.LocationType.CITY, dist_loc or state_loc)
-        locality_loc = _resolve_job_loc(locality_str, Location.LocationType.LOCALITY, city_loc or dist_loc or state_loc)
-
-        target_loc = locality_loc or city_loc or dist_loc or state_loc
-        if target_loc:
-            JobLocation.objects.get_or_create(job=job, location=target_loc)
-
-        # 12. Job Skills (ERD Section 4: job_skills)
-        skills_input = data.get('skills') or []
-        if isinstance(skills_input, list):
-            for sk_item in skills_input:
-                sk_name = str(sk_item).strip()
-                if not sk_name:
-                    continue
-                # If skill already exists in master catalog, attach it.
-                # If HR typed a new custom skill, create with is_active=False
-                # so it attaches to this job but DOES NOT immediately become an active master catalog skill!
-                sk_obj = Skill.objects.filter(name__iexact=sk_name).first()
-                if not sk_obj:
-                    sk_obj = Skill.objects.create(name=sk_name, is_active=False)
-                JobSkill.objects.get_or_create(job=job, skill=sk_obj, defaults={'is_required': True})
-
-        # 13. Job Employment Types (ERD Section 4: job_employment_types)
+        # 11-13. Job location, skills and employment type
+        _set_job_location(job, data)
+        _set_job_skills(job, data.get('skills') or [])
         if emp_type_obj:
             JobEmploymentType.objects.get_or_create(job=job, employment_type=emp_type_obj)
 
@@ -5713,7 +5790,7 @@ class RecruiterDashboardView(APIView):
                 "id": str(inv.id),
                 "candidate_name": cand.full_name if cand else "Candidate",
                 "job_title": inv.job.title if inv.job else "Role",
-                "time": inv.scheduled_time.strftime("%I:%M %p") if inv.scheduled_time else "10:00 AM",
+                "time": inv.scheduled_time.strftime("%I:%M %p") if inv.scheduled_time else "",
                 "type": inv.get_interview_type_display() if hasattr(inv, 'get_interview_type_display') else inv.interview_type,
                 "status": inv.status
             })

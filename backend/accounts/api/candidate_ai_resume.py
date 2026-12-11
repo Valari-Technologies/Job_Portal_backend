@@ -2,6 +2,8 @@ import json
 import logging
 import re
 import zlib
+import os
+import tempfile
 from django.utils import timezone
 from django.db import transaction
 from django.core.files.base import ContentFile
@@ -343,14 +345,25 @@ class CandidateAIResumeAnalyzeView(APIView):
                 except Exception:
                     pass
 
+        # Uploaded PDFs are kept in the database; the disk copy does not survive a redeploy.
+        temp_path = None
+        if resume_obj and resume_obj.file_data and not (pdf_path and os.path.exists(pdf_path)):
+            with tempfile.NamedTemporaryFile(suffix='.pdf', delete=False) as handle:
+                handle.write(bytes(resume_obj.file_data))
+                temp_path = pdf_path = handle.name
+
         # Run AI Analysis
-        analysis_result = analyze_resume_with_ai(
-            resume_data=resume_data,
-            target_role=target_role,
-            job_description=manual_jd,
-            candidate_name=candidate_name,
-            pdf_path=pdf_path
-        )
+        try:
+            analysis_result = analyze_resume_with_ai(
+                resume_data=resume_data,
+                target_role=target_role,
+                job_description=manual_jd,
+                candidate_name=candidate_name,
+                pdf_path=pdf_path
+            )
+        finally:
+            if temp_path:
+                os.remove(temp_path)
 
         data = analysis_result.get("data", {})
         analysis_payload = {
@@ -360,8 +373,8 @@ class CandidateAIResumeAnalyzeView(APIView):
             "jobTitle": target_role,
             "companyName": job_obj.hr.company_name if (job_obj and job_obj.hr) else "Target Employer",
             "manualJobDescription": manual_jd or None,
-            "score": data.get("score", 85),
-            "scoreLabel": data.get("scoreLabel", "Strong"),
+            "score": data.get("score", 0),
+            "scoreLabel": data.get("scoreLabel", "Needs Work"),
             "scoreFeedback": data.get("scoreFeedback", f"Optimized suggestions generated for {target_role}."),
             "missingKeywords": data.get("missingKeywords", []),
             "matchedKeywords": data.get("matchedKeywords", []),

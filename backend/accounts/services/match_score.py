@@ -76,6 +76,25 @@ def _location_fit(job, profile):
     return 0
 
 
+def match_details(job, profile):
+    """Why the score is what it is, or None when there is no score."""
+    required = {}
+    for job_skill in job.job_skills.all():
+        required.setdefault(_clean(job_skill.skill.name), job_skill.skill.name.strip())
+    offered = _candidate_skills(profile)
+    if not required or not offered:
+        return None
+
+    fit = _location_fit(job, profile)
+    return {
+        'matched_skills': sorted((name for key, name in required.items() if key in offered), key=str.lower),
+        'missing_skills': sorted((name for key, name in required.items() if key not in offered), key=str.lower),
+        'required_years': float(job.experience_min or job.experience_required or 0),
+        'candidate_years': round(float(_candidate_years(profile)), 1),
+        'location_fit': None if fit is None else {1: 'MATCH', 0.5: 'SAME_STATE', 0: 'DIFFERENT'}[fit],
+    }
+
+
 def calculate_match_score(job, profile):
     """Return 0-100, or None when there is not enough data to compare."""
     required = {_clean(js.skill.name) for js in job.job_skills.all()}

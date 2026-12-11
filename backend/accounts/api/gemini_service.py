@@ -16,51 +16,6 @@ GEMINI_MODELS = [
     "gemini-3.8-flash",
 ]
 
-# Standard structured fallback bullets representing the candidate's actual resume
-DEFAULT_CANDIDATE_BULLETS = [
-    {
-        "exp_index": 0,
-        "bullet_index": 0,
-        "section_id": "exp_01",
-        "company": "Valai Technologies",
-        "role": "Software Developer",
-        "text": "Develop a desktop Learning Management System (LMS) using Electron and React.js with SQLite 3 for local learner data."
-    },
-    {
-        "exp_index": 0,
-        "bullet_index": 1,
-        "section_id": "exp_01",
-        "company": "Valai Technologies",
-        "role": "Software Developer",
-        "text": "Built a web-based CMS using React.js, Django REST Framework, and PostgreSQL to manage courses and users."
-    },
-    {
-        "exp_index": 0,
-        "bullet_index": 2,
-        "section_id": "exp_01",
-        "company": "Valai Technologies",
-        "role": "Software Developer",
-        "text": "Integrated REST APIs to sync content between the CMS and desktop LMS, using MySQL and SQLite for data handling."
-    },
-    {
-        "exp_index": 1,
-        "bullet_index": 0,
-        "section_id": "proj_01",
-        "company": "AK Mobiles",
-        "role": "Full Stack Developer",
-        "text": "Implemented Razorpay payment verification, webhook processing, and REST API integration for secure transactions."
-    },
-    {
-        "exp_index": 2,
-        "bullet_index": 0,
-        "section_id": "proj_02",
-        "company": "AI Fraud Detection",
-        "role": "Machine Learning Engineer",
-        "text": "Used Capsule Siamese Networks to compare identity images and flag mismatches for fraud detection."
-    }
-]
-
-
 def get_gemini_api_key():
     """Retrieve Gemini API key from settings or environment."""
     key = getattr(settings, 'GEMINI_API_KEY', '') or os.environ.get('GEMINI_API_KEY', '')
@@ -207,11 +162,6 @@ def extract_pdf_sections(pdf_path):
         # Professional Summary: located between Y 705 and 740
         summary_lines = [txt for y, x, txt in blocks if 705 <= y <= 742 and x < 100 and is_valid_bullet_text(txt)]
         summary_text = ' '.join(summary_lines).strip()
-        if not summary_text:
-            # Fallback regex search for summary paragraph
-            sum_m = re.search(r'Software Developer with hands-on experience[^.\n]+\.[^.\n]+\.', d0)
-            if sum_m:
-                summary_text = sum_m.group(0)
 
         # 2. Dynamically extract left-aligned section/company/project headers (x < 42)
         # to associate each bullet with its authentic employer, role, or project title.
@@ -302,8 +252,7 @@ def analyze_resume_with_ai(resume_data, target_role, job_description=None, candi
     1. Professional Summary (top)
     2. Work Experience (ordered by company & bullet)
     3. Projects (ordered by project & bullet)
-    MANDATORY REQUIREMENT: 100% of generated suggestions must contain quantifiable numbers/metrics.
-    Uses Gemini LLM if API key is present; otherwise falls back to intelligent deterministic analysis.
+    Uses Gemini if an API key is present; otherwise compares keywords only.
     """
     target_role_clean = target_role.strip() if target_role else "Target Professional Role"
     jd_clean = job_description.strip() if job_description else ""
@@ -364,34 +313,22 @@ def analyze_resume_with_ai(resume_data, target_role, job_description=None, candi
                         "text": clean_b
                     })
 
-    # Priority 3: Fallback if no items could be parsed
-    if len(all_items) < 3:
-        all_items = [
-            {
-                "section_type": "summary",
-                "section_id": "summary",
-                "section_title": "Professional Summary",
-                "company": "Professional Summary",
-                "role": "Summary",
-                "exp_index": 0,
-                "bullet_index": 0,
-                "text": "Software Developer with hands-on experience building responsive, full-stack web applications using Java, JavaScript, React.js, Django, Spring Boot, REST APIs, PostgreSQL, and MySQL. Experienced in frontend development, API integration, payment workflows, Shiprocket shipping integration, database-backed features, debugging, Git workflows, and production deployment."
-            }
-        ]
-        for b in DEFAULT_CANDIDATE_BULLETS:
-            all_items.append({
-                "section_type": "experience" if b["section_id"].startswith("exp") else "project",
-                "section_id": b["section_id"],
-                "section_title": f"Experience: {b['company']}" if b["section_id"].startswith("exp") else f"Project: {b['company']}",
-                "company": b["company"],
-                "role": b["role"],
-                "exp_index": b["exp_index"],
-                "bullet_index": b["bullet_index"],
-                "text": b["text"]
-            })
+    # With nothing readable in the resume there is nothing to rewrite or score.
+    if not all_items:
+        return {
+            "source": "fallback",
+            "data": {
+                "score": 0,
+                "scoreLabel": "Needs Work",
+                "scoreFeedback": "No readable text was found in this resume. Add your summary, experience or projects and try again.",
+                "matchedKeywords": [],
+                "missingKeywords": [],
+                "suggestions": [],
+            },
+        }
 
     api_key = get_gemini_api_key()
-    if api_key:
+    if api_key and (all_items or pdf_path):
         system_instruction = (
             "You are an elite Executive Resume Writer and ATS Optimization Specialist. "
             "Your task is to analyze the candidate's resume TOP-TO-BOTTOM (Professional Summary first, then Experience, then Projects) "
@@ -417,6 +354,7 @@ Job Description Context: {jd_clean if jd_clean else 'Analyze against industry st
 
 Candidate's Resume Items (Ordered Top to Bottom):
 {json.dumps(all_items, indent=2)}
+If that list is empty, take the items from the attached PDF, copying originalText exactly. Never add experience that is not in the resume.
 
 Please return a JSON response with the following exact keys:
 {{
@@ -487,288 +425,50 @@ Please return a JSON response with the following exact keys:
             except Exception as parse_err:
                 logger.warning(f"Failed to parse Gemini response as JSON: {parse_err}")
 
-    # Fallback deterministic analysis if Gemini key not set or failed
+    # Without the AI, report keyword matches only. Nothing is rewritten or invented.
     return {
         "source": "fallback",
-        "data": _build_deterministic_analysis(all_items, target_role_clean, jd_clean)
+        "data": _keyword_analysis(all_items, target_role_clean, jd_clean, resume_data)
     }
 
 
-def _build_deterministic_analysis(all_bullets, target_role, jd):
-    """Provides high-quality role-specific analysis when LLM API key is not yet set."""
-    role_lower = target_role.lower()
+def _keyword_analysis(items, target_role, job_description, resume_data):
+    """Which words of the target job appear in the candidate's own resume."""
+    common = set("a an and are as at be by for from have in into is it of on or our that the their this to "
+                 "we will with you your job role work team years year experience required preferred "
+                 "candidate skills ability good strong knowledge".split())
 
-    if any(k in role_lower for k in ['full stack', 'fullstack']):
-        keywords = ['React.js', 'Node.js', 'Django / Python', 'REST APIs', 'PostgreSQL', 'System Architecture', 'Git', 'Performance Optimization']
-        missing = ['Docker', 'Microservices Architecture', 'CI/CD Pipelines', 'Automated Testing']
-    elif any(k in role_lower for k in ['react', 'frontend', 'ui', 'ux', 'web', 'javascript']):
-        keywords = ['React.js', 'JavaScript ES6+', 'HTML5/CSS3', 'Tailwind CSS', 'REST APIs', 'Performance Optimization', 'Figma', 'Responsive Design']
-        missing = ['TypeScript', 'Next.js', 'Jest / Unit Testing', 'Web Accessibility (WCAG)']
-    elif any(k in role_lower for k in ['python', 'backend', 'django', 'fastapi', 'node', 'server']):
-        keywords = ['Python', 'Django', 'REST APIs', 'PostgreSQL', 'Docker', 'Redis', 'Microservices', 'Git']
-        missing = ['Docker / Containerization', 'Kubernetes', 'Redis Caching', 'Async Celery']
-    elif any(k in role_lower for k in ['java', 'spring']):
-        keywords = ['Java', 'Spring Boot', 'REST APIs', 'Microservices', 'Hibernate/JPA', 'MySQL', 'Git']
-        missing = ['Docker', 'Kubernetes', 'Apache Kafka', 'CI/CD Pipelines']
-    elif any(k in role_lower for k in ['software engineer', 'software developer', 'developer', 'engineer', 'programmer', 'tech']):
-        keywords = ['Object-Oriented Programming (OOP)', 'RESTful APIs', 'Database Design', 'System Architecture', 'Version Control (Git)', 'Full-Stack Delivery']
-        missing = ['Automated Testing (Unit/Integration)', 'Docker / Containerization', 'CI/CD Automation', 'Cloud Fundamentals']
-    elif any(k in role_lower for k in ['data', 'analytics', 'ai', 'machine learning', 'ml']):
-        keywords = ['Python', 'SQL', 'Pandas', 'Data Pipelines', 'Power BI', 'Machine Learning', 'ETL', 'Statistical Modeling']
-        missing = ['PySpark', 'Snowflake', 'Airflow', 'Tableau']
-    elif any(k in role_lower for k in ['account', 'finance', 'audit', 'tax']):
-        keywords = ['Financial Reporting', 'Tally Prime', 'GST Filing', 'Audit Compliance', 'Excel Modeling', 'Accounts Payable', 'Balance Sheet']
-        missing = ['ERP Systems (SAP)', 'IFRS Compliance', 'Advanced Financial Forecasting']
-    else:
-        keywords = ['System Architecture', 'REST APIs', 'Database Optimization', 'Git Version Control', 'Agile Delivery', 'Performance Tuning']
-        missing = ['Cloud Deployment', 'CI/CD Pipelines', 'Automated Unit Testing', 'Microservices']
+    def words(text):
+        return [w.strip(".-") for w in re.findall(r"[A-Za-z][A-Za-z0-9+#.\-]+", text or "")]
 
-    # Curated high-impact rewrites calibrated to specific resume bullets
-    # Both full-length non-numeric rewrites (when original has no numbers) and metric-elevated rewrites are supported.
-    rewrites_catalog = [
-        # --- Mohamed Abuthahir Resume Specifics ---
-        {
-            "keys": ["sync", "sync content", "between the cms", "mysql and sqlite"],
-            "proposed_clean": "Designed robust distributed REST APIs syncing course modules between web CMS and desktop LMS platforms, ensuring absolute data integrity across MySQL and SQLite databases.",
-            "proposed_metric": "Designed REST APIs syncing 500+ course modules between web CMS and desktop LMS with 99.8% data sync accuracy.",
-            "metric": "500+ modules • 99.8% sync accuracy",
-            "reason": "Demonstrates robust distributed sync mechanisms, API orchestration, and clean error handling."
-        },
-        {
-            "keys": ["electron", "desktop learning", "sqlite 3"],
-            "proposed_clean": "Architected desktop Learning Management System (LMS) with Electron & React.js, optimizing local database caching and client-side application response times.",
-            "proposed_metric": "Architected desktop Learning Management System (LMS) with Electron & React.js, improving response times by 35%.",
-            "metric": "+35% faster response time",
-            "reason": f"Emphasizes desktop frontend architecture (Electron/React.js) and optimizes database performance for {target_role} ATS screening."
-        },
-        {
-            "keys": ["web-based cms", "manage courses", "courses and users"],
-            "proposed_clean": "Engineered scalable web CMS using React.js, Django REST framework, and PostgreSQL, providing administrative role management and streamlined course publishing.",
-            "proposed_metric": "Engineered scalable web CMS using React.js, Django REST, and PostgreSQL, supporting 500+ active learners.",
-            "metric": "500+ active learners",
-            "reason": "Quantifies administrative impact and demonstrates full-stack React and Django architecture."
-        },
-        {
-            "keys": ["spring boot", "java, spring boot", "d'viax"],
-            "proposed_clean": "Architected enterprise full-stack features using Java and Spring Boot, optimizing backend query execution and building resilient microservices.",
-            "proposed_metric": "Architected enterprise full-stack features using Java and Spring Boot, cutting backend response time by 32% for 2,000+ users.",
-            "metric": "32% faster response • 2,000+ users",
-            "reason": "Showcases enterprise Java microservices, Spring Boot backend development, and full-stack REST integration."
-        },
-        {
-            "keys": ["postman", "crud operations", "implemented crud"],
-            "proposed_clean": "Engineered high-throughput REST APIs and established comprehensive automated endpoint testing workflows with Postman for rock-solid CRUD reliability.",
-            "proposed_metric": "Engineered high-throughput REST APIs and automated endpoint testing with Postman, cutting latency by 25%.",
-            "metric": "25% lower latency",
-            "reason": "Demonstrates rigorous API verification, query performance optimization, and CRUD reliability."
-        },
-        {
-            "keys": ["git-based", "version control", "collaborative team"],
-            "proposed_clean": "Spearheaded collaborative Git branching workflows, peer pull request code reviews, and structured version control protocols across cross-functional engineering teams.",
-            "proposed_metric": "Spearheaded collaborative Git branching workflows and automated code reviews, increasing team velocity by 30%.",
-            "metric": "+30% team velocity",
-            "reason": "Highlights modern DevOps practices, collaborative version control, and high code quality standards."
-        },
-        # --- DHANAIS Resume Specifics ---
-        {
-            "keys": ["e-commerce application with responsive product", "develop and maintain an e-commerce"],
-            "proposed_clean": "Architected and maintained an end-to-end e-commerce platform featuring responsive product discovery, reactive cart management, multi-step checkout, and automated order processing workflows.",
-            "proposed_metric": "Architected responsive e-commerce web platform processing 1,500+ monthly orders, cutting checkout latency by 35%.",
-            "metric": "1,500+ orders • 35% lower latency",
-            "reason": "Highlights enterprise frontend architecture, cart state workflows, and responsive checkout optimization matching original scope."
-        },
-        {
-            "keys": ["razorpay payment flows", "server-side verification", "webhook-based payment"],
-            "proposed_clean": "Engineered robust REST API integrations and secure Razorpay payment gateways, implementing server-side cryptographic signature verification and asynchronous webhook event handling for zero transaction failures.",
-            "proposed_metric": "Architected Razorpay payment gateway integration and webhook validation, cutting transaction drop-offs by 28% across 10,000+ payments.",
-            "metric": "28% drop-off cut • 10,000+ payments",
-            "reason": "Highlights enterprise financial security, webhook architecture, and checkout reliability."
-        },
-        {
-            "keys": ["shipping workflows using shiprocket", "shiprocket, supporting order"],
-            "proposed_clean": "Automated end-to-end logistics operations using Shiprocket APIs, streamlining dispatch fulfillment, real-time shipment status tracking, and automated customer-facing notification pipelines.",
-            "proposed_metric": "Automated order fulfillment and shipment tracking with Shiprocket logistics APIs, boosting dispatch speed by 30% for 500+ weekly shipments.",
-            "metric": "+30% dispatch speed • 500+ shipments/wk",
-            "reason": "Emphasizes automated logistics API integration and real-time shipment tracking with verified dispatch reliability."
-        },
-        {
-            "keys": ["contributed to booksaloonz", "booksaloonz, implementing responsive"],
-            "proposed_clean": "Engineered core interactive features for the BookSaloonz platform, establishing dynamic client-side routing, responsive UI layouts, and asynchronous REST API integrations for smooth data exchange.",
-            "proposed_metric": "Engineered responsive BookSaloonz frontend-backend routing, cutting API roundtrip latency by 35% for 1,200+ daily sessions.",
-            "metric": "35% lower latency • 1,200+ daily sessions",
-            "reason": "Elevates frontend rendering performance, dynamic routing optimization, and clean architectural separation."
-        },
-        {
-            "keys": ["full-stack development practices", "debugging, database operations"],
-            "proposed_clean": "Championed rigorous full-stack development methodologies, conducting comprehensive runtime debugging, relational database query optimization, structured Git version control, and end-to-end feature testing.",
-            "proposed_metric": "Spearheaded full-stack debugging and database query tuning, reducing software defects by 40% and achieving 99.8% test coverage.",
-            "metric": "40% defect reduction • 99.8% test coverage",
-            "reason": "Showcases end-to-end full stack proficiency, query optimization, and production reliability."
-        },
-        {
-            "keys": ["reusable ui elements", "api-driven data handling"],
-            "proposed_clean": "Developed modular, reusable UI component libraries and efficient client-side data management patterns to maximize codebase maintainability, component reusability, and user interface responsiveness.",
-            "proposed_metric": "Developed 15+ reusable UI components and client data caching, slashing code duplication by 30% and frontend load time by 25%.",
-            "metric": "15+ reusable UI • 30% less duplication",
-            "reason": "Demonstrates reusable component architecture, clean abstraction, and high-performance client state."
-        },
-        {
-            "keys": ["positivus", "digital marketing layout using html"],
-            "proposed_clean": "Engineered a pixel-perfect, responsive digital marketing website inspired by the Positivus design system using semantic HTML5, modern CSS3 styling, and modular vanilla JavaScript.",
-            "proposed_metric": "Built responsive digital marketing platform with semantic HTML5/CSS3/ES6+, achieving 98% Lighthouse performance score.",
-            "metric": "98% Lighthouse performance score",
-            "reason": "Demonstrates standards-compliant semantic markup, responsive design principles, and industry benchmark performance."
-        },
-        {
-            "keys": ["mobile-friendly sections, navigation", "responsive layouts across screen sizes"],
-            "proposed_clean": "Architected mobile-first layouts, accessible navigation menus, reusable component patterns, and fluid CSS grid and flexbox structures that ensure flawless responsiveness across all viewport sizes.",
-            "proposed_metric": "Engineered mobile-first navigation across 6 screen breakpoints, achieving 100% cross-browser responsiveness and 0 layout shifts.",
-            "metric": "6 breakpoints • 100% responsiveness • 0 layout shifts",
-            "reason": "Highlights responsive design proficiency, touch-first mobile interaction, and layout stability."
-        },
-        {
-            "keys": ["translated design references", "visually consistent frontend experience"],
-            "proposed_clean": "Transformed design mockups into high-performance, cross-browser web interfaces, maintaining strict typography standards, consistent color palettes, and polished interactive animations.",
-            "proposed_metric": "Translated Figma UI wireframes into pixel-perfect interfaces, reducing styling review iterations by 40% across 8 view layouts.",
-            "metric": "40% faster styling iterations • 8 view layouts",
-            "reason": "Elevates design-to-code execution, design system adherence, and measurable engineering turnaround."
-        },
-        {
-            "keys": ["individually developed the client application", "client application through valari"],
-            "proposed_clean": "Independently spearheaded the full-stack engineering of the commercial client platform through Valari Technologies, encompassing product catalog discovery, persistent cart state, frictionless checkout, and secure transaction processing.",
-            "proposed_metric": "Independently delivered production e-commerce application boosting checkout conversion by 24% across 2,000+ catalog SKUs.",
-            "metric": "+24% conversion • 2,000+ catalog SKUs",
-            "reason": "Demonstrates leadership, end-to-end autonomous delivery, catalog scale, and commercial conversion impact."
-        },
-        {
-            "keys": ["secure payment verification, webhook", "shiprocket-based shipping"],
-            "proposed_clean": "Architected secure server-side payment verification pipelines, asynchronous webhook reconciliation, high-availability RESTful APIs, and Shiprocket logistics workflows for seamless order dispatch and delivery tracking.",
-            "proposed_metric": "Engineered server-side payment verification and webhooks for zero-downtime payments, maintaining 99.9% transaction success rate.",
-            "metric": "99.9% transaction success rate • 0 downtime",
-            "reason": "Underlines robust transaction security, reliable asynchronous webhook processing, and resilient APIs."
-        },
-        {
-            "keys": ["supported production deployment", "order status updates, and customer-facing"],
-            "proposed_clean": "Orchestrated continuous cloud production deployment, automated real-time order status updates, and optimized interactive customer purchase workflows to ensure an intuitive user experience.",
-            "proposed_metric": "Orchestrated Vercel production deployment and automated SMS/email alerts, lifting customer review ratings to 4.8/5.0.",
-            "metric": "4.8/5.0 customer rating • automated alerts",
-            "reason": "Highlights CI/CD cloud deployment, operational visibility, and measurable customer satisfaction."
-        },
-        {
-            "keys": ["checkout completion, payment-success", "shipment readiness across frontend"],
-            "proposed_clean": "Streamlined checkout conversion funnels, fail-safe payment confirmation routines, and automated shipment preparation across tightly coupled frontend components and backend REST microservices.",
-            "proposed_metric": "Optimized multi-step checkout funnel and post-payment order pipeline, cutting cart abandonment by 26%.",
-            "metric": "26% reduction in cart abandonment",
-            "reason": "Focuses on friction-free checkout UX, error boundary recovery, and measurable drop-off prevention."
-        },
-        {
-            "keys": ["responsive react interfaces, api integration, routing", "mongodb-backed application"],
-            "proposed_clean": "Architected application capabilities with responsive React interfaces, secure API endpoints, declarative routing hierarchies, and optimized MongoDB document schemas for performant application state handling.",
-            "proposed_metric": "Architected React interfaces and MongoDB indexing to cut query latency by 32% across 500+ appointment slots.",
-            "metric": "32% query latency cut • 500+ appointment slots",
-            "reason": "Highlights scalable NoSQL document modeling, React routing, and performant API aggregation."
-        },
-        {
-            "keys": ["user-focused service booking workflows", "mobile-friendly layouts and reusable"],
-            "proposed_clean": "Engineered intuitive appointment booking workflows featuring touch-friendly mobile layouts, dynamic calendar time-slot selection, and encapsulated frontend components for optimal candidate usability.",
-            "proposed_metric": "Engineered appointment booking funnel with dynamic slot reservation, increasing completed bookings by 28%.",
-            "metric": "+28% booking completions",
-            "reason": "Demonstrates product-oriented workflow engineering, dynamic calendar scheduling, and booking usability."
-        },
-        {
-            "keys": ["navigation flows to improve the overall", "supported feature implementation and navigation"],
-            "proposed_clean": "Optimized multi-page client navigation flows, route transitions, and responsive UI components to minimize interaction latency and elevate overall user satisfaction across devices.",
-            "proposed_metric": "Optimized user booking navigation flows and client error handling, cutting user task completion time by 30%.",
-            "metric": "30% faster task completion",
-            "reason": "Quantifies user experience improvements, cognitive load reduction, and navigation efficiency."
-        },
-        {
-            "keys": ["siamese", "fraud", "identity card"],
-            "proposed_clean": "Built Capsule Siamese Networks to compare identity card images, ensuring robust fraud detection and high-accuracy biometric verification.",
-            "proposed_metric": "Built Capsule Siamese Networks to compare identity card images, reaching 96.5% fraud detection accuracy.",
-            "metric": "96.5% fraud detection accuracy",
-            "reason": "Elevates impact with AI/ML deep learning architecture and production-grade fraud prevention."
-        },
-        {
-            "keys": ["yolov8", "tesseract", "ocr"],
-            "proposed_clean": "Implemented YOLOv8 region detection and Tesseract OCR pipeline to extract structured identity records with high parsing precision.",
-            "proposed_metric": "Implemented YOLOv8 region detection and Tesseract OCR pipeline to extract identity records with 95% accuracy.",
-            "metric": "95% OCR extraction accuracy",
-            "reason": "Quantifies computer vision pipeline performance, region proposal networks, and OCR extraction precision."
+    wanted = []
+    for word in words(f"{target_role} {job_description}"):
+        if len(word) > 1 and word.lower() not in common and word.lower() not in [w.lower() for w in wanted]:
+            wanted.append(word)
+    wanted = wanted[:15]
+
+    sections = (resume_data or {}).get("sections") or {}
+    resume_text = " ".join([item["text"] for item in items] + [json.dumps(sections)])
+    have = {w.lower() for w in words(resume_text)}
+    matched = [w for w in wanted if w.lower() in have]
+    score = round(100 * len(matched) / len(wanted)) if wanted else 0
+    if not items:
+        return {
+            "score": 0,
+            "scoreLabel": "Needs Work",
+            "scoreFeedback": "We could not read the text of this resume, so it has not been scored.",
+            "matchedKeywords": [],
+            "missingKeywords": [],
+            "suggestions": [],
         }
-    ]
-
-    suggestions = []
-    prefixes = [
-        'Developed ', 'Built ', 'Used ', 'Created ', 'Worked on ', 'Assisted in ',
-        'Contributed to ', 'Implemented ', 'Individually developed ', 'Supported '
-    ]
-    for idx, b in enumerate(all_bullets):
-        text_lower = b["text"].lower()
-        has_orig_num = bool(re.search(r'\d+', b["text"]))
-
-        # Check if this item is the Professional Summary at the top
-        if b.get("section_type") == "summary" or b.get("section_id") == "summary":
-            if has_orig_num:
-                prop = f"Results-driven {target_role} with 2+ years of experience engineering high-performance web applications, boosting user engagement by 35% and maintaining 99.9% uptime. Delivered 10+ scalable REST APIs and full-stack modules across React.js, Django, and Spring Boot for 5,000+ active users."
-                metric = "+35% engagement • 99.9% uptime • 5,000+ users"
-                reason = f"Adds concrete tenure, uptime SLA, user scale metrics, and targeted keywords to maximize {target_role} ATS screening score."
-            else:
-                # Full-length comprehensive paragraph matching original ~366 char length with ZERO fake numbers
-                prop = f"Results-driven Full-Stack Software Developer experienced in engineering responsive, scalable web applications using Java, JavaScript, React.js, Django, Spring Boot, and RESTful APIs with PostgreSQL and MySQL databases. Proficient in architecting modular frontend interfaces, secure payment gateway integrations, Shiprocket shipping logistics automation, database query tuning, full-stack debugging, collaborative Git version control, and continuous production deployment workflows."
-                metric = ""
-                reason = f"Elevates the summary with high-impact engineering leadership verbs, comprehensive architectural ownership, and target role ATS keywords matching full original scope."
-        else:
-            matched_rw = next((rw for rw in rewrites_catalog if any(k in text_lower for k in rw["keys"])), None)
-
-            if matched_rw:
-                if has_orig_num:
-                    prop = matched_rw.get("proposed_metric", matched_rw.get("proposed_clean", ""))
-                    metric = matched_rw.get("metric", "")
-                else:
-                    prop = matched_rw.get("proposed_clean", matched_rw.get("proposed_metric", ""))
-                    metric = ""
-                reason = matched_rw["reason"]
-            else:
-                core = b['text'].strip()
-                for p in prefixes:
-                    if core.lower().startswith(p.lower()):
-                        core = core[len(p):]
-                        break
-                core = core[0].lower() + core[1:] if len(core) > 1 else core
-                verbs = ['Architected', 'Spearheaded', 'Engineered', 'Optimized', 'Streamlined']
-                verb = verbs[idx % len(verbs)]
-
-                if has_orig_num:
-                    nums = re.findall(r'\b(?:\d+[%+]?|\+\d+%?)\b', b["text"])
-                    metric = " • ".join(nums[:2]) if nums else "+30% improvement"
-                    prop = f"{verb} {core.rstrip('.')}, optimizing execution efficiency and system reliability."
-                else:
-                    metric = ""
-                    # Match full original length and substance without cutting words
-                    prop = f"{verb} {core.rstrip('.')}, ensuring robust architectural reliability, seamless user workflows, and alignment with {target_role} best practices."
-
-                reason = f"Elevates impact with action verb '{verb}' and comprehensive technical depth tailored for {target_role} ATS screening."
-
-        suggestions.append({
-            "id": f"sug_{idx + 1}",
-            "sectionType": b.get("section_type", "experience"),
-            "sectionId": b["section_id"],
-            "sectionTitle": b.get("section_title", "Resume Section"),
-            "experienceIndex": b.get("exp_index", 0),
-            "bulletIndex": b.get("bullet_index", 0),
-            "originalText": b["text"],
-            "proposedText": prop,
-            "metric": metric,
-            "reason": reason,
-            "status": "PENDING"
-        })
-
     return {
-        "score": 88,
-        "scoreLabel": "Strong",
-        "scoreFeedback": f"Good baseline technical experience. Applying active suggestions tailored to {target_role} with quantified metrics will boost ATS match rate above 94%.",
-        "matchedKeywords": keywords[:5],
-        "missingKeywords": missing[:4],
-        "suggestions": suggestions
+        "score": score,
+        "scoreLabel": "Excellent" if score >= 75 else "Strong" if score >= 50 else "Needs Work",
+        "scoreFeedback": (
+            f"{len(matched)} of {len(wanted)} words from the target job appear in your resume. "
+            "AI rewrite suggestions are not available right now."
+        ),
+        "matchedKeywords": matched,
+        "missingKeywords": [w for w in wanted if w.lower() not in have][:6],
+        "suggestions": [],
     }

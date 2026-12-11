@@ -91,6 +91,15 @@ from .payments import (
     RazorpayVerifyPaymentView,
     RazorpayWebhookView,
     RecruiterInvoiceDownloadView,
+    PostingPlansView,
+)
+
+from .recruiter_jobs import RecruiterJobCloseView, RecruiterJobDetailView
+from .recruiter_applications import (
+    RecruiterApplicationBulkStatusView, RecruiterApplicationExportView, RecruiterApplicationNoteView,
+)
+from .two_factor import (
+    TwoFactorDisableView, TwoFactorEnableView, TwoFactorSetupView, TwoFactorView,
 )
 
 urlpatterns = [
@@ -397,6 +406,9 @@ urlpatterns = [
 
     # Recruiter Applications Endpoints
     path('recruiter/applications/', RecruiterApplicationListView.as_view(), name='recruiter_applications_list'),
+    path('recruiter/applications/export/', RecruiterApplicationExportView.as_view(), name='recruiter_application_export'),
+    path('recruiter/applications/bulk-status/', RecruiterApplicationBulkStatusView.as_view(), name='recruiter_application_bulk_status'),
+    path('recruiter/applications/<int:pk>/notes/', RecruiterApplicationNoteView.as_view(), name='recruiter_application_notes'),
     path('recruiter/applications/<int:pk>/status/', RecruiterApplicationStatusUpdateView.as_view(), name='recruiter_application_status_update'),
     path('recruiter/applications/<int:pk>/interview/', RecruiterApplicationScheduleInterviewView.as_view(), name='recruiter_application_schedule_interview'),
     path('recruiter/applications/<int:pk>/message/', RecruiterApplicationSendMessageView.as_view(), name='recruiter_application_send_message'),
@@ -404,7 +416,14 @@ urlpatterns = [
     path('recruiter/interviews/bulk-action/', RecruiterInterviewBulkActionView.as_view(), name='recruiter_interviews_bulk_action'),
     path('recruiter/interviews/<int:pk>/', RecruiterInterviewDetailUpdateView.as_view(), name='recruiter_interview_detail_update'),
     path('recruiter/jobs/', RecruiterJobListView.as_view(), name='recruiter_jobs_list_create'),
+    path('recruiter/jobs/<int:pk>/', RecruiterJobDetailView.as_view(), name='recruiter_job_detail'),
+    path('recruiter/jobs/<int:pk>/close/', RecruiterJobCloseView.as_view(), name='recruiter_job_close'),
     path('recruiter/dashboard/', RecruiterDashboardView.as_view(), name='recruiter_dashboard'),
+    path('recruiter/commerce/plans/', PostingPlansView.as_view(), name='posting_plans'),
+    path('2fa/', TwoFactorView.as_view(), name='two_factor'),
+    path('2fa/setup/', TwoFactorSetupView.as_view(), name='two_factor_setup'),
+    path('2fa/enable/', TwoFactorEnableView.as_view(), name='two_factor_enable'),
+    path('2fa/disable/', TwoFactorDisableView.as_view(), name='two_factor_disable'),
     path('admin/dashboard/', AdminDashboardView.as_view(), name='admin_dashboard'),
     path('recruiter/commerce-summary/', RecruiterCommerceSummaryView.as_view(), name='recruiter_commerce_summary'),
     path('recruiter/commerce/razorpay/order/', RazorpayCreateOrderView.as_view(), name='razorpay_create_order'),

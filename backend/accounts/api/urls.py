@@ -98,6 +98,7 @@ from .recruiter_jobs import RecruiterJobCloseView, RecruiterJobDetailView
 from .recruiter_applications import (
     RecruiterApplicationBulkStatusView, RecruiterApplicationExportView, RecruiterApplicationNoteView,
 )
+from .recruiter_settings import RecruiterNotificationPreferencesView
 from .two_factor import (
     TwoFactorDisableView, TwoFactorEnableView, TwoFactorSetupView, TwoFactorView,
 )
@@ -149,6 +150,11 @@ urlpatterns = [
         'employer/profile/',
         EmployerProfileView.as_view(),
         name='employer_profile'
+    ),
+    path(
+        'employer/notification-preferences/',
+        RecruiterNotificationPreferencesView.as_view(),
+        name='employer_notification_preferences'
     ),
     path(
         'change-password/',

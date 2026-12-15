@@ -19,6 +19,7 @@ from ..services.profile_completion import calculate_candidate_profile_completion
 from ..services.match_score import calculate_match_score, match_details
 from ..services.screening import clean_questions, evaluate_answers, public_questions, screening_summary
 from ..services.resume_links import is_valid_resume_key, resume_file_url
+from django.conf import settings
 from django.http import HttpResponse
 from django.utils.decorators import method_decorator
 from django.views.decorators.clickjacking import xframe_options_exempt
@@ -137,56 +138,88 @@ class AdminCreateUserView(generics.CreateAPIView):
             or 'http://localhost:5173'
         ).rstrip('/')
 
-        if target_role in (User.Role.HR, User.Role.ADMIN) and new_user and new_user.email:
+        if target_role in (User.Role.HR, User.Role.ADMIN, User.Role.CANDIDATE) and new_user and new_user.email:
             from django.utils.html import escape
+            from .email_utils import send_platform_email
 
             is_admin_role = (target_role == User.Role.ADMIN)
-            role_label = "Admin" if is_admin_role else "HR (Recruiter)"
-            login_page_label = "Admin Login Page" if is_admin_role else "HR Login Page"
+            role_labels = {
+                User.Role.ADMIN: ("Admin", "Admin Login Page"),
+                User.Role.HR: ("HR (Recruiter)", "HR Login Page"),
+                User.Role.CANDIDATE: ("Candidate", "Candidate Login Page"),
+            }
+            role_label, login_page_label = role_labels.get(target_role, ("User", "Login Page"))
             account_name = new_user.get_full_name() or new_user.username or new_user.email
+            portal_suffix = "?portal=admin" if is_admin_role else ""
             login_link = f"{frontend_origin}/admin" if is_admin_role else f"{frontend_origin}/login"
-            forgot_password_link = (
-                f"{frontend_origin}/forgot-password?portal=admin"
-                if is_admin_role
-                else f"{frontend_origin}/forgot-password"
-            )
-            plain_message = (
-                f"Welcome to TN Jobz, {account_name}!\n\n"
-                f"Your {role_label} account has been created.\n\n"
-                f"Login Credentials:\n"
-                f"Email: {new_user.email}\n"
-                f"Password: {created_password}\n"
-                f"{login_page_label}: {login_link}\n\n"
-                f"YOU CAN CHANGE THE PASSWORD USING FORGOT PASSWORD\n"
-                f"Click 'Forgot password?' on the {login_page_label} (or visit {forgot_password_link}) "
-                f"to update the password created by the Super Admin.\n"
-            )
-            html_message = (
-                f"<div style=\"font-family: Arial, sans-serif; color: #0f172a; line-height: 1.6; max-width: 600px;\">"
-                f"<h2 style=\"color: #3B00FF; margin-bottom: 8px;\">Welcome to TN Jobz!</h2>"
-                f"<p>Hello <strong>{escape(account_name)}</strong>,</p>"
-                f"<p>Your <strong>{escape(role_label)}</strong> account has been created on <strong>TN Jobz</strong>. "
-                f"You can log in using the credentials below:</p>"
-                f"<div style=\"background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px 18px; margin: 16px 0;\">"
-                f"<p style=\"margin: 4px 0;\"><strong>Email:</strong> {escape(new_user.email)}</p>"
-                f"<p style=\"margin: 4px 0;\"><strong>Password:</strong> {escape(str(created_password))}</p>"
-                f"<p style=\"margin: 8px 0 4px;\"><strong>{escape(login_page_label)}:</strong> "
-                f"<a href=\"{escape(login_link)}\" style=\"color: #3B00FF; font-weight: bold;\">{escape(login_link)}</a></p>"
-                f"</div>"
-                f"<p style=\"margin: 16px 0; padding: 12px 14px; background: #fef3c7; border: 1px solid #f59e0b; border-radius: 8px; color: #92400e;\">"
-                f"<strong>YOU CAN CHANGE THE PASSWORD USING FORGOT PASSWORD</strong>"
-                f"</p>"
-                f"<p style=\"font-size: 13px; color: #475569;\">"
-                f"On the {escape(login_page_label)}, click <strong>Forgot password?</strong> "
-                f"(<a href=\"{escape(forgot_password_link)}\" style=\"color: #3B00FF;\">{escape(forgot_password_link)}</a>) "
-                f"to replace the initial password with your own new password."
-                f"</p>"
-                f"</div>"
-            )
-            from .email_utils import send_platform_email
+            forgot_password_link = f"{frontend_origin}/forgot-password{portal_suffix}"
+
+            if send_invite or not created_password:
+                uid = urlsafe_base64_encode(force_bytes(new_user.pk))
+                token = default_token_generator.make_token(new_user)
+                setup_link = f"{frontend_origin}/reset-password/{uid}/{token}{portal_suffix}"
+                plain_message = (
+                    f"Welcome to TN Jobz, {account_name}!\n\n"
+                    f"Your {role_label} account has been created on TN Jobz.\n\n"
+                    f"Please click the link below to set your password and log in:\n"
+                    f"{setup_link}\n\n"
+                    f"{login_page_label}: {login_link}\n"
+                    f"This link is valid for 24 hours."
+                )
+                html_message = (
+                    f"<div style=\"font-family: Arial, sans-serif; color: #0f172a; line-height: 1.6; max-width: 600px;\">"
+                    f"<h2 style=\"color: #3B00FF; margin-bottom: 8px;\">Welcome to TN Jobz!</h2>"
+                    f"<p>Hello <strong>{escape(account_name)}</strong>,</p>"
+                    f"<p>Your <strong>{escape(role_label)}</strong> account has been created on <strong>TN Jobz</strong>.</p>"
+                    f"<p style=\"margin: 18px 0;\">"
+                    f"<a href=\"{escape(setup_link)}\" style=\"display: inline-block; padding: 12px 20px; background: #3B00FF; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: bold;\">Set Your Password</a>"
+                    f"</p>"
+                    f"<p style=\"font-size: 13px; color: #475569;\">Or copy this link: "
+                    f"<a href=\"{escape(setup_link)}\" style=\"color: #3B00FF;\">{escape(setup_link)}</a></p>"
+                    f"<p style=\"font-size: 13px; color: #475569;\"><strong>{escape(login_page_label)}:</strong> "
+                    f"<a href=\"{escape(login_link)}\" style=\"color: #3B00FF;\">{escape(login_link)}</a></p>"
+                    f"</div>"
+                )
+                subject = f"Welcome to TN Jobz — Set Up Your {role_label} Password"
+            else:
+                plain_message = (
+                    f"Welcome to TN Jobz, {account_name}!\n\n"
+                    f"Your {role_label} account has been created.\n\n"
+                    f"Login Credentials:\n"
+                    f"Email: {new_user.email}\n"
+                    f"Password: {created_password}\n"
+                    f"{login_page_label}: {login_link}\n\n"
+                    f"YOU CAN CHANGE THE PASSWORD USING FORGOT PASSWORD\n"
+                    f"Click 'Forgot password?' on the {login_page_label} (or visit {forgot_password_link}) "
+                    f"to update the password created by the Super Admin.\n"
+                )
+                html_message = (
+                    f"<div style=\"font-family: Arial, sans-serif; color: #0f172a; line-height: 1.6; max-width: 600px;\">"
+                    f"<h2 style=\"color: #3B00FF; margin-bottom: 8px;\">Welcome to TN Jobz!</h2>"
+                    f"<p>Hello <strong>{escape(account_name)}</strong>,</p>"
+                    f"<p>Your <strong>{escape(role_label)}</strong> account has been created on <strong>TN Jobz</strong>. "
+                    f"You can log in using the credentials below:</p>"
+                    f"<div style=\"background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px 18px; margin: 16px 0;\">"
+                    f"<p style=\"margin: 4px 0;\"><strong>Email:</strong> {escape(new_user.email)}</p>"
+                    f"<p style=\"margin: 4px 0;\"><strong>Password:</strong> {escape(str(created_password))}</p>"
+                    f"<p style=\"margin: 8px 0 4px;\"><strong>{escape(login_page_label)}:</strong> "
+                    f"<a href=\"{escape(login_link)}\" style=\"color: #3B00FF; font-weight: bold;\">{escape(login_link)}</a></p>"
+                    f"</div>"
+                    f"<p style=\"margin: 16px 0; padding: 12px 14px; background: #fef3c7; border: 1px solid #f59e0b; border-radius: 8px; color: #92400e;\">"
+                    f"<strong>YOU CAN CHANGE THE PASSWORD USING FORGOT PASSWORD</strong>"
+                    f"</p>"
+                    f"<p style=\"font-size: 13px; color: #475569;\">"
+                    f"On the {escape(login_page_label)}, click <strong>Forgot password?</strong> "
+                    f"(<a href=\"{escape(forgot_password_link)}\" style=\"color: #3B00FF;\">{escape(forgot_password_link)}</a>) "
+                    f"to replace the initial password with your own new password."
+                    f"</p>"
+                    f"</div>"
+                )
+                subject = f"Welcome to TN Jobz — Your {role_label} Account Credentials"
+
             setup_email_sent, email_err = send_platform_email(
                 to_email=new_user.email,
-                subject=f"Welcome to TN Jobz — Your {role_label} Account Credentials",
+                subject=subject,
                 message=plain_message,
                 html_message=html_message,
             )
@@ -196,31 +229,6 @@ class AdminCreateUserView(generics.CreateAPIView):
             print("\n==================================================")
             print(f"[{target_role} WELCOME EMAIL] Recipient: {new_user.email} | Sent: {setup_email_sent}")
             print(f"[{target_role} LOGIN LINK]: {login_link}")
-            print("==================================================\n")
-        elif send_invite and new_user and new_user.email:
-            uid = urlsafe_base64_encode(force_bytes(new_user.pk))
-            token = default_token_generator.make_token(new_user)
-            setup_link = f"{frontend_origin}/reset-password/{uid}/{token}"
-            try:
-                send_mail(
-                    subject="TN Jobz - Set Up Your Account Password",
-                    message=(
-                        f"Hello {new_user.get_full_name() or new_user.username},\n\n"
-                        f"Your account has been created on TN Jobz.\n"
-                        f"Please click the link below to set your password and activate your login:\n"
-                        f"{setup_link}\n\n"
-                        f"This link is valid for 24 hours."
-                    ),
-                    from_email=None,
-                    recipient_list=[new_user.email],
-                    fail_silently=True,
-                )
-                setup_email_sent = True
-            except Exception:
-                pass
-            print("\n==================================================")
-            print(f"[ACCOUNT SETUP EMAIL] Recipient: {new_user.email}")
-            print(f"[SETUP LINK]: {setup_link}")
             print("==================================================\n")
 
         if target_role == User.Role.HR and new_user:
@@ -3911,7 +3919,8 @@ class CandidateApplicationListView(generics.ListAPIView):
             )
 
             # Notify Employer HR
-            if job.hr and job.hr.user:
+            from .recruiter_settings import hr_wants
+            if job.hr and job.hr.user and hr_wants(job.hr, 'new_applications_in_app'):
                 Notification.objects.create(
                     user=job.hr.user,
                     notification_type='JOB_APPLICATION_RECEIVED',

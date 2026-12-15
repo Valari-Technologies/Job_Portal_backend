@@ -185,7 +185,8 @@ def send_application_lifecycle_email(application, event_type, extra=None, reques
             print(f"[APPLICATION EMAIL ERROR] Candidate {cand_email}: {err}")
 
         # Also notify HR for that job
-        if hr_email:
+        from .recruiter_settings import hr_wants
+        if hr_email and hr_wants(hr, 'new_applications_email'):
             hr_apps_url = f"{origin}/recruiter/applications"
             hr_subject = f"TN Jobz: New Application for {job_title}"
             hr_plain = (

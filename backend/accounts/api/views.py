@@ -4350,6 +4350,25 @@ class RecruiterApplicationListView(APIView):
         }, status=status.HTTP_200_OK)
 
 
+def _notify_super_admin_candidate_selected(app):
+    """Notify Super Admins & Moderators when a candidate is selected for a job."""
+    cand_user = app.candidate.user if app.candidate else None
+    cand_name = (
+        (app.candidate.full_name if app.candidate else None)
+        or ((cand_user.get_full_name() or cand_user.username) if cand_user else None)
+        or "Candidate"
+    )
+    job_title = app.job.title if app.job else "Position"
+    comp_name = app.job.hr.company_name if (app.job and app.job.hr and app.job.hr.company_name) else "Employer"
+    notify_super_admins_and_moderators(
+        notification_type='CANDIDATE_SELECTED',
+        title=f"Candidate Selected for {job_title}",
+        message=f"Candidate '{cand_name}' was selected for '{job_title}' at '{comp_name}'.",
+        reference_type='Application',
+        reference_id=app.id,
+    )
+
+
 def _change_application_status(app, new_status, user):
     """Set the status, record the history and notify the candidate."""
     with transaction.atomic():
@@ -4389,6 +4408,9 @@ def _change_application_status(app, new_status, user):
                 reference_type='Application',
                 reference_id=app.id
             )
+
+        if new_status in ('SELECTED', 'ACCEPTED') and old_status not in ('SELECTED', 'ACCEPTED'):
+            _notify_super_admin_candidate_selected(app)
 
 
 class RecruiterApplicationStatusUpdateView(APIView):
@@ -4639,8 +4661,11 @@ def _sync_application_on_interview_change(interview):
             app.status = 'INTERVIEW'
             app.save(update_fields=['status', 'updated_at'])
     elif interview.status == Interview.Status.COMPLETED and interview.result in ('SELECTED', 'REJECTED'):
+        old_status = app.status
         app.status = interview.result
         app.save(update_fields=['status', 'updated_at'])
+        if interview.result == 'SELECTED' and old_status not in ('SELECTED', 'ACCEPTED'):
+            _notify_super_admin_candidate_selected(app)
 
 
 class RecruiterInterviewDetailUpdateView(APIView):

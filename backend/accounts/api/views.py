@@ -2577,8 +2577,8 @@ class SkillPublicListView(generics.ListAPIView):
 def notify_super_admins_and_moderators(notification_type, title, message, reference_type=None, reference_id=None, hr_user=None):
     """
     Dispatch a notification to all active Super Admins, plus:
-    - When `hr_user` is provided: the specific Admin who created that HR (if any).
-    - When `hr_user` is omitted: all active Admin users (for global platform alerts).
+    - When `hr_user` is provided: ONLY the specific Admin who created that HR (if any).
+    - When `hr_user` is omitted: Super Admins only (Admins only receive alerts for their own HRs).
     """
     super_admins = list(
         User.objects.filter(
@@ -2592,13 +2592,6 @@ def notify_super_admins_and_moderators(notification_type, title, message, refere
         creator = getattr(hr_user, 'created_by', None)
         if creator and creator.role == User.Role.ADMIN and creator.status == User.Status.ACTIVE:
             recipients[creator.id] = creator
-    else:
-        admins = User.objects.filter(
-            role=User.Role.ADMIN,
-            status=User.Status.ACTIVE,
-        ).distinct()
-        for adm in admins:
-            recipients[adm.id] = adm
 
     notifications = [
         Notification(
@@ -2663,6 +2656,51 @@ def check_and_update_job_expiry():
             description=f"Job #{j.id} '{j.title}' automatically transitioned to EXPIRED due to reaching deadline {j.application_deadline}."
         )
 
+def _get_user_notifications_queryset(user):
+    """
+    Return the live, role-scoped Notification queryset for `user`:
+    - SUPER_ADMIN: all notifications addressed to them.
+    - ADMIN: ONLY notifications belonging to HRs created by this Admin (`created_by=user`)
+      plus direct admin-targeted broadcasts/account updates.
+    - HR / CANDIDATE: all notifications addressed to them.
+    """
+    qs = Notification.objects.filter(user=user).select_related('user').order_by('-created_at', '-id')
+    if user.role != User.Role.ADMIN:
+        return qs
+
+    owned_hr_user_ids = list(
+        User.objects.filter(role=User.Role.HR, created_by=user).values_list('id', flat=True)
+    )
+    if not owned_hr_user_ids:
+        return qs.filter(notification_type__in=['PLATFORM_BROADCAST', 'ADMIN_ACCOUNT_UPDATE'])
+
+    owned_hr_profile_ids = list(
+        HRProfile.objects.filter(user_id__in=owned_hr_user_ids).values_list('id', flat=True)
+    )
+    owned_job_ids = list(
+        Job.objects.filter(hr__user_id__in=owned_hr_user_ids).values_list('id', flat=True)
+    )
+    owned_app_ids = list(
+        Application.objects.filter(job__hr__user_id__in=owned_hr_user_ids).values_list('id', flat=True)
+    )
+    owned_interview_ids = list(
+        Interview.objects.filter(application__job__hr__user_id__in=owned_hr_user_ids).values_list('id', flat=True)
+    )
+    owned_verification_ids = list(
+        EmployerVerification.objects.filter(employer__user_id__in=owned_hr_user_ids).values_list('id', flat=True)
+    )
+
+    return qs.filter(
+        Q(reference_type__iexact='Job', reference_id__in=owned_job_ids)
+        | Q(reference_type__iexact='Application', reference_id__in=owned_app_ids)
+        | Q(reference_type__iexact='Interview', reference_id__in=owned_interview_ids)
+        | Q(reference_type__iexact='HRProfile', reference_id__in=owned_hr_profile_ids)
+        | Q(reference_type__iexact='EmployerVerification', reference_id__in=owned_verification_ids)
+        | Q(reference_type__iexact='User', reference_id__in=owned_hr_user_ids)
+        | Q(notification_type__in=['PLATFORM_BROADCAST', 'ADMIN_ACCOUNT_UPDATE'])
+    )
+
+
 class NotificationListView(generics.ListAPIView):
     """
     List notifications. Every user (Candidate, Employer, Super Admin, Admin)
@@ -2681,12 +2719,12 @@ class NotificationListView(generics.ListAPIView):
         user = self.request.user
         scope = self.request.query_params.get('scope', '').strip().lower()
 
-        # By default, each user (including Super Admin) reviews their own inbox.
-        # If an admin specifically requests the global audit feed, scope='all_users' can be used.
-        if user.role in [User.Role.SUPER_ADMIN, User.Role.ADMIN] and scope == 'all_users':
+        # By default, each user (including Super Admin) reviews their own scoped inbox.
+        # Only Super Admin can request the global platform audit feed with scope='all_users'.
+        if user.role == User.Role.SUPER_ADMIN and scope == 'all_users':
             queryset = Notification.objects.select_related('user').order_by('-created_at', '-id')
         else:
-            queryset = Notification.objects.filter(user=user).select_related('user').order_by('-created_at', '-id')
+            queryset = _get_user_notifications_queryset(user)
 
         # Filter by unread
         unread_param = self.request.query_params.get('unread_only', '').strip().lower()
@@ -2747,7 +2785,7 @@ class NotificationMarkAllReadView(APIView):
     permission_classes = (permissions.IsAuthenticated,)
 
     def post(self, request):
-        updated_count = Notification.objects.filter(user=request.user, is_read=False).update(is_read=True)
+        updated_count = _get_user_notifications_queryset(request.user).filter(is_read=False).update(is_read=True)
         return Response({
             "message": f"Marked {updated_count} notifications as read.",
             "count": updated_count
@@ -2761,7 +2799,7 @@ class NotificationUnreadCountView(APIView):
     permission_classes = (permissions.IsAuthenticated,)
 
     def get(self, request):
-        count = Notification.objects.filter(user=request.user, is_read=False).count()
+        count = _get_user_notifications_queryset(request.user).filter(is_read=False).count()
         return Response({"unread_count": count}, status=status.HTTP_200_OK)
 
 
@@ -2924,13 +2962,14 @@ class JobReportCreateView(APIView):
                 status=JobReport.Status.PENDING
             )
 
-            # Notify Super Admins / Moderators
+            # Notify Super Admins & creator Admin
             notify_super_admins_and_moderators(
                 notification_type='JOB_REPORT_SUBMISSION',
                 title=f"New Job Report: {job.title}",
                 message=f"Job #{job.id} '{job.title}' reported by {request.user.email} for reason: {reason}.",
                 reference_type='JobReport',
-                reference_id=report.id
+                reference_id=report.id,
+                hr_user=job.hr.user if job.hr else None,
             )
 
             log_audit_event(

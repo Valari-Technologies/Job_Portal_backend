@@ -4525,6 +4525,15 @@ class RecruiterApplicationStatusUpdateView(APIView):
         if not new_status or new_status not in Application.Status.values:
             return Response({"detail": f"Invalid status: {new_status}"}, status=status.HTTP_400_BAD_REQUEST)
 
+        # Sending the same status again changes nothing and must not email the candidate twice.
+        if new_status == app.status:
+            return Response({"message": "Status unchanged.", "status": app.status}, status=status.HTTP_200_OK)
+
+        from ..services.application_rules import move_problem
+        problem = move_problem(app.status, new_status)
+        if problem:
+            return Response({"detail": problem}, status=status.HTTP_400_BAD_REQUEST)
+
         _change_application_status(app, new_status, request.user)
 
         from .email_utils import send_application_lifecycle_email

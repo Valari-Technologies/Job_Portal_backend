@@ -166,6 +166,11 @@ def _apply_form(job, data):
     return None
 
 
+def _edit_needs_review(job):
+    """True when saving a change to this live job sends it back for admin approval."""
+    return job.status == Job.Status.PUBLISHED and job.hr.trust_level not in ('TRUSTED', 'HIGH')
+
+
 class RecruiterJobDetailView(APIView):
     permission_classes = (permissions.IsAuthenticated, IsHRRole)
 
@@ -173,7 +178,12 @@ class RecruiterJobDetailView(APIView):
         job = _own_job(request.user, pk)
         if job is None:
             return _error('Job not found.', status.HTTP_404_NOT_FOUND)
-        return Response({"id": str(job.id), "status": job.status, "form": _form_data(job)})
+        return Response({
+            "id": str(job.id),
+            "status": job.status,
+            "form": _form_data(job),
+            "edit_needs_review": _edit_needs_review(job),
+        })
 
     def patch(self, request, pk):
         with transaction.atomic():
@@ -189,7 +199,7 @@ class RecruiterJobDetailView(APIView):
                 return _error(problem)
 
             # A live job that changes is reviewed again, unless the employer is trusted.
-            needs_review = job.status == Job.Status.PUBLISHED and job.hr.trust_level not in ('TRUSTED', 'HIGH')
+            needs_review = _edit_needs_review(job)
             if needs_review:
                 job.status = Job.Status.PENDING_REVIEW
             job.save()
@@ -225,7 +235,7 @@ class RecruiterJobDetailView(APIView):
                 description=f"Employer edited job #{job.id}", request=request,
             )
 
-        return Response({"id": str(job.id), "status": job.status})
+        return Response({"id": str(job.id), "status": job.status, "sent_for_review": needs_review})
 
 
 class RecruiterJobCloseView(APIView):

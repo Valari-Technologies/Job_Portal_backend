@@ -129,6 +129,18 @@ class AdminCreateUserView(generics.CreateAPIView):
 
         self.perform_create(serializer)
         new_user = serializer.instance
+
+        if request.user.role == User.Role.ADMIN and target_role == User.Role.HR and new_user:
+            admin_name = request.user.get_full_name() or request.user.username or request.user.email
+            hr_name = new_user.get_full_name() or new_user.username or new_user.email
+            notify_super_admins_and_moderators(
+                notification_type='HR_CREATED_BY_ADMIN',
+                title=f"New HR Created: {hr_name}",
+                message=f"Admin '{admin_name}' created HR account '{hr_name}' ({new_user.email}).",
+                reference_type='User',
+                reference_id=new_user.id,
+                hr_user=new_user,
+            )
         created_password = request.data.get('password', '')
         send_invite = bool(request.data.get('send_invite'))
         setup_email_sent = False
@@ -1952,13 +1964,14 @@ class EmployerSubmitVerificationView(APIView):
                 submitted_at=timezone.now()
             )
 
-            # Notify Super Admins / Moderators
+            # Notify Super Admins & creator Admin
             notify_super_admins_and_moderators(
                 notification_type='EMPLOYER_VERIFICATION_SUBMISSION',
                 title='New Employer Verification Request',
                 message=f"Employer '{hr_profile.company_name or request.user.email}' submitted company details for verification.",
                 reference_type='EmployerVerification',
-                reference_id=verification.id
+                reference_id=verification.id,
+                hr_user=request.user,
             )
 
             log_audit_event(
@@ -2226,13 +2239,14 @@ class EmployerJobSubmitView(APIView):
                 job.status = Job.Status.PENDING_REVIEW
             job.save()
 
-            # Notify Super Admins / Moderators
+            # Notify Super Admins & creator Admin
             notify_super_admins_and_moderators(
                 notification_type='JOB_SUBMISSION',
                 title='New Job Submitted for Review',
                 message=f"Employer '{job.hr.company_name or job.hr.user.email}' submitted job '{job.title}' (ID: #{job.id}) for review.",
                 reference_type='Job',
-                reference_id=job.id
+                reference_id=job.id,
+                hr_user=request.user,
             )
 
             log_audit_event(
@@ -2560,24 +2574,42 @@ class SkillPublicListView(generics.ListAPIView):
         return queryset
 
 
-def notify_super_admins_and_moderators(notification_type, title, message, reference_type=None, reference_id=None):
+def notify_super_admins_and_moderators(notification_type, title, message, reference_type=None, reference_id=None, hr_user=None):
     """
-    Helper to dispatch notification to all active Super Admin and Admin users.
+    Dispatch a notification to all active Super Admins, plus:
+    - When `hr_user` is provided: the specific Admin who created that HR (if any).
+    - When `hr_user` is omitted: all active Admin users (for global platform alerts).
     """
-    moderators = User.objects.filter(
-        role__in=[User.Role.SUPER_ADMIN, User.Role.ADMIN],
-        status=User.Status.ACTIVE
-    ).distinct()
+    super_admins = list(
+        User.objects.filter(
+            role=User.Role.SUPER_ADMIN,
+            status=User.Status.ACTIVE,
+        ).distinct()
+    )
+    recipients = {u.id: u for u in super_admins}
+
+    if hr_user is not None:
+        creator = getattr(hr_user, 'created_by', None)
+        if creator and creator.role == User.Role.ADMIN and creator.status == User.Status.ACTIVE:
+            recipients[creator.id] = creator
+    else:
+        admins = User.objects.filter(
+            role=User.Role.ADMIN,
+            status=User.Status.ACTIVE,
+        ).distinct()
+        for adm in admins:
+            recipients[adm.id] = adm
+
     notifications = [
         Notification(
-            user=mod,
+            user=recipient,
             notification_type=notification_type,
             title=title,
             message=message,
             reference_type=reference_type,
-            reference_id=reference_id
+            reference_id=reference_id,
         )
-        for mod in moderators
+        for recipient in recipients.values()
     ]
     if notifications:
         Notification.objects.bulk_create(notifications)
@@ -2610,13 +2642,14 @@ def check_and_update_job_expiry():
                 reference_id=j.id
             )
         
-        # 2. Notify Super Admins & Moderators
+        # 2. Notify Super Admins & creator Admin
         notify_super_admins_and_moderators(
             notification_type='JOB_EXPIRED',
             title=f"Job Listing Expired: {j.title}",
             message=f"Job #{j.id} '{j.title}' from {j.hr.company_name if j.hr else 'Employer'} reached its application deadline ({j.application_deadline}) and expired.",
             reference_type='Job',
-            reference_id=j.id
+            reference_id=j.id,
+            hr_user=j.hr.user if j.hr else None,
         )
 
         # 3. Log Audit Event
@@ -3947,7 +3980,8 @@ class CandidateApplicationListView(generics.ListAPIView):
                 title=f"New Application for {job.title}",
                 message=f"Candidate '{cand_name}' applied for '{job.title}' at '{comp_name}'.",
                 reference_type='Application',
-                reference_id=application.id
+                reference_id=application.id,
+                hr_user=job.hr.user if job.hr else None,
             )
 
         from .email_utils import send_application_lifecycle_email
@@ -4384,6 +4418,7 @@ def _notify_super_admin_candidate_selected(app):
         message=f"Candidate '{cand_name}' was selected for '{job_title}' at '{comp_name}'.",
         reference_type='Application',
         reference_id=app.id,
+        hr_user=app.job.hr.user if (app.job and app.job.hr) else None,
     )
 
 
@@ -4560,6 +4595,22 @@ class RecruiterApplicationScheduleInterviewView(APIView):
                     reference_type='Interview',
                     reference_id=interview.id
                 )
+
+            # Notify Super Admins & creator Admin
+            cand_name = (
+                (app.candidate.full_name if app.candidate else None)
+                or (app.candidate.user.get_full_name() if (app.candidate and app.candidate.user) else None)
+                or "Candidate"
+            )
+            comp_name = app.job.hr.company_name if (app.job and app.job.hr and app.job.hr.company_name) else request.user.email
+            notify_super_admins_and_moderators(
+                notification_type='INTERVIEW_SCHEDULED',
+                title=f"Interview Scheduled for {app.job.title}",
+                message=f"Recruiter '{comp_name}' scheduled a {interview_type} interview with '{cand_name}' for '{app.job.title}' on {scheduled_date} at {parsed_time.strftime('%I:%M %p')}.",
+                reference_type='Interview',
+                reference_id=interview.id,
+                hr_user=request.user,
+            )
 
         from .email_utils import send_application_lifecycle_email
         send_application_lifecycle_email(
@@ -5159,13 +5210,20 @@ class RecruiterJobListView(APIView):
             ip_address=request.META.get('REMOTE_ADDR', '127.0.0.1')
         )
 
-        # 15. Notify Super Admins & Moderators about new job submission
+        # 15. Notify Super Admins & creator Admin about new job post
+        job_notif_type = "JOB_PUBLISHED" if job.status == Job.Status.PUBLISHED else ("JOB_DRAFT" if job.status == Job.Status.DRAFT else "JOB_PENDING_APPROVAL")
+        job_notif_title = (
+            f"New Job Published: {job.title}"
+            if job.status == Job.Status.PUBLISHED
+            else (f"New Job Draft Saved: {job.title}" if job.status == Job.Status.DRAFT else f"New Job Pending Approval: {job.title}")
+        )
         notify_super_admins_and_moderators(
-            notification_type="JOB_PENDING_APPROVAL",
-            title=f"New Job Pending Approval: {job.title}",
-            message=f"Recruiter '{hr_profile.company_name or user.email}' submitted new job '{job.title}' (ID: #{job.id}) for moderation review.",
+            notification_type=job_notif_type,
+            title=job_notif_title,
+            message=f"Recruiter '{hr_profile.company_name or user.email}' created job '{job.title}' (ID: #{job.id}, Status: {job.get_status_display()}).",
             reference_type="Job",
-            reference_id=job.id
+            reference_id=job.id,
+            hr_user=user,
         )
 
         return Response({

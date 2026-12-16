@@ -208,6 +208,16 @@ class RecruiterJobDetailView(APIView):
                     message=f"'{job.hr.company_name or request.user.email}' edited job '{job.title}' (ID: #{job.id}).",
                     reference_type='Job',
                     reference_id=job.id,
+                    hr_user=request.user,
+                )
+            else:
+                notify_super_admins_and_moderators(
+                    notification_type='JOB_UPDATED',
+                    title=f"Job Updated: {job.title}",
+                    message=f"'{job.hr.company_name or request.user.email}' updated job '{job.title}' (ID: #{job.id}).",
+                    reference_type='Job',
+                    reference_id=job.id,
+                    hr_user=request.user,
                 )
             log_audit_event(
                 actor=request.user, action='JOB_EDIT', target_type='Job', target_id=job.id,
@@ -231,6 +241,14 @@ class RecruiterJobCloseView(APIView):
             job.status = Job.Status.CLOSED
             job.closed_at = timezone.now()
             job.save(update_fields=['status', 'closed_at', 'updated_at'])
+            notify_super_admins_and_moderators(
+                notification_type='JOB_CLOSED',
+                title=f"Job Closed: {job.title}",
+                message=f"'{job.hr.company_name or request.user.email}' closed job '{job.title}' (ID: #{job.id}).",
+                reference_type='Job',
+                reference_id=job.id,
+                hr_user=request.user,
+            )
             log_audit_event(
                 actor=request.user, action='JOB_CLOSE', target_type='Job', target_id=job.id,
                 target_repr=f"Job #{job.id} - {job.title}", outcome='SUCCESS',

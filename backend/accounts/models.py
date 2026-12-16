@@ -1467,6 +1467,25 @@ class PaymentOrder(models.Model):
         return f"{self.invoice_number} {self.plan_name} ({self.status})"
 
 
+class JobView(models.Model):
+    """One person looking at one job on one day (refreshing does not add views)."""
+    job = models.ForeignKey(Job, on_delete=models.CASCADE, related_name="views")
+    # "u<user id>" for a signed-in candidate, "a<hash>" for a visitor.
+    viewer_key = models.CharField(max_length=64)
+    day = models.DateField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "job_views"
+        constraints = [
+            models.UniqueConstraint(fields=["job", "viewer_key", "day"], name="unique_job_view_per_day"),
+        ]
+        indexes = [models.Index(fields=["job", "created_at"])]
+
+    def __str__(self):
+        return f"View of job #{self.job_id} by {self.viewer_key} on {self.day}"
+
+
 class TwoFactor(models.Model):
     """A user's authenticator-app key. It is in force only once enabled_at is set."""
     user = models.OneToOneField(User, on_delete=models.CASCADE, related_name="two_factor")

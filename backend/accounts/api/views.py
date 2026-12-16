@@ -3752,6 +3752,15 @@ class CandidateJobDetailView(generics.RetrieveAPIView):
             Q(status=Job.Status.EXPIRED)
         )
 
+    def retrieve(self, request, *args, **kwargs):
+        job = self.get_object()
+        # Only the job page itself asks to be counted (?view=1); other screens
+        # that fetch the job (apply, resume picker) do not add views.
+        if request.query_params.get('view') == '1':
+            from ..services.job_views import record_job_view
+            record_job_view(request, job)
+        return Response(self.get_serializer(job).data)
+
 
 class CandidateToggleSavedJobView(APIView):
     """

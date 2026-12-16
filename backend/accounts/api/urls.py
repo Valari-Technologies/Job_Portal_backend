@@ -99,6 +99,7 @@ from .recruiter_applications import (
     RecruiterApplicationBulkStatusView, RecruiterApplicationExportView, RecruiterApplicationNoteView,
 )
 from .recruiter_settings import RecruiterNotificationPreferencesView
+from .recruiter_analytics import RecruiterAnalyticsView
 from .two_factor import (
     TwoFactorDisableView, TwoFactorEnableView, TwoFactorSetupView, TwoFactorView,
 )
@@ -425,6 +426,7 @@ urlpatterns = [
     path('recruiter/jobs/<int:pk>/', RecruiterJobDetailView.as_view(), name='recruiter_job_detail'),
     path('recruiter/jobs/<int:pk>/close/', RecruiterJobCloseView.as_view(), name='recruiter_job_close'),
     path('recruiter/dashboard/', RecruiterDashboardView.as_view(), name='recruiter_dashboard'),
+    path('recruiter/analytics/', RecruiterAnalyticsView.as_view(), name='recruiter_analytics'),
     path('recruiter/commerce/plans/', PostingPlansView.as_view(), name='posting_plans'),
     path('2fa/', TwoFactorView.as_view(), name='two_factor'),
     path('2fa/setup/', TwoFactorSetupView.as_view(), name='two_factor_setup'),

@@ -1,6 +1,7 @@
 import functools
 import operator
 import os
+from zoneinfo import ZoneInfo
 from django.utils import timezone
 from datetime import timedelta
 from django.db import models
@@ -5112,6 +5113,8 @@ class RecruiterJobListView(APIView):
                 "status_label": j.get_status_display(),
                 "can_share": j.status == Job.Status.PUBLISHED and is_featured(j.plan_id),
                 "deadline": j.application_deadline.isoformat() if j.application_deadline else "",
+                # The day it went live; drafts and jobs awaiting review show the day they were created.
+                "posted_date": (j.published_at or j.created_at).astimezone(ZoneInfo('Asia/Kolkata')).date().isoformat(),
                 "application_type": j.application_type or "PROFILE_RESUME",
                 "description": j.description or "",
                 "responsibilities": j.responsibilities or "",

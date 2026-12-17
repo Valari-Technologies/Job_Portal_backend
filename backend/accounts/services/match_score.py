@@ -35,7 +35,7 @@ def _candidate_years(profile):
         return profile.experience_total
     days = sum(
         max(0, ((exp.end_date or date.today()) - exp.start_date).days)
-        for exp in profile.experiences.all()
+        for exp in profile.experiences.all() if exp.start_date
     )
     return days / 365
 

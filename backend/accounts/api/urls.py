@@ -104,6 +104,13 @@ from .two_factor import (
     TwoFactorDisableView, TwoFactorEnableView, TwoFactorSetupView, TwoFactorView,
 )
 
+from .engagement import (
+    RecruiterThreadView, CandidateThreadView, RecruiterUnreadMessagesView, RecruiterBulkMessageView,
+    RecruiterInterviewSlotsView, CandidateEngagementView, CandidateBookSlotView,
+    JobTemplateListView, JobTemplateDetailView,
+)
+from .candidate_search import CandidateSearchView, CandidateContactView, CandidateVisibilityView
+
 urlpatterns = [
     path('admin/analytics/', AdminAnalyticsView.as_view(), name='admin_analytics'),
     path('companies/public/', PublicCompanyListView.as_view(), name='public_company_list'),
@@ -427,6 +434,18 @@ urlpatterns = [
     path('recruiter/jobs/<int:pk>/close/', RecruiterJobCloseView.as_view(), name='recruiter_job_close'),
     path('recruiter/dashboard/', RecruiterDashboardView.as_view(), name='recruiter_dashboard'),
     path('recruiter/analytics/', RecruiterAnalyticsView.as_view(), name='recruiter_analytics'),
+    path('recruiter/applications/<int:pk>/messages/', RecruiterThreadView.as_view(), name='recruiter_thread'),
+    path('recruiter/applications/<int:pk>/slots/', RecruiterInterviewSlotsView.as_view(), name='recruiter_slots'),
+    path('recruiter/applications/bulk-message/', RecruiterBulkMessageView.as_view(), name='recruiter_bulk_message'),
+    path('recruiter/messages/unread/', RecruiterUnreadMessagesView.as_view(), name='recruiter_unread_messages'),
+    path('recruiter/candidate-search/', CandidateSearchView.as_view(), name='candidate_search'),
+    path('recruiter/candidate-search/<int:pk>/contact/', CandidateContactView.as_view(), name='candidate_contact'),
+    path('recruiter/job-templates/', JobTemplateListView.as_view(), name='job_templates'),
+    path('recruiter/job-templates/<int:pk>/', JobTemplateDetailView.as_view(), name='job_template_detail'),
+    path('candidate/applications/<int:pk>/messages/', CandidateThreadView.as_view(), name='candidate_thread'),
+    path('candidate/engagement/', CandidateEngagementView.as_view(), name='candidate_engagement'),
+    path('candidate/interview-slots/<int:pk>/book/', CandidateBookSlotView.as_view(), name='candidate_book_slot'),
+    path('candidate/visibility/', CandidateVisibilityView.as_view(), name='candidate_visibility'),
     path('recruiter/commerce/plans/', PostingPlansView.as_view(), name='posting_plans'),
     path('2fa/', TwoFactorView.as_view(), name='two_factor'),
     path('2fa/setup/', TwoFactorSetupView.as_view(), name='two_factor_setup'),

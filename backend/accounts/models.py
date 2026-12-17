@@ -460,6 +460,10 @@ class CandidateProfile(models.Model):
     profile_completion = models.IntegerField(
         default=0
     )
+    # Off until the candidate turns it on: only then can recruiters find them in search.
+    visible_to_recruiters = models.BooleanField(
+        default=False
+    )
     extra_data = models.JSONField(
         default=dict,
         blank=True
@@ -538,7 +542,11 @@ class Experience(models.Model):
     designation = models.CharField(
         max_length=100
     )
-    start_date = models.DateField()
+    # Empty when the candidate typed a period that has no readable date.
+    start_date = models.DateField(
+        blank=True,
+        null=True
+    )
     end_date = models.DateField(
         blank=True,
         null=True
@@ -1484,6 +1492,56 @@ class JobView(models.Model):
 
     def __str__(self):
         return f"View of job #{self.job_id} by {self.viewer_key} on {self.day}"
+
+
+class CandidateContact(models.Model):
+    """A recruiter reached out to a candidate found in search; this unlocks their contact details."""
+    hr = models.ForeignKey(HRProfile, on_delete=models.CASCADE, related_name="candidate_contacts")
+    candidate = models.ForeignKey(CandidateProfile, on_delete=models.CASCADE, related_name="recruiter_contacts")
+    job = models.ForeignKey(Job, on_delete=models.SET_NULL, blank=True, null=True, related_name="candidate_contacts")
+    message = models.TextField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "candidate_contacts"
+        constraints = [models.UniqueConstraint(fields=["hr", "candidate"], name="unique_hr_candidate_contact")]
+
+
+class InterviewSlot(models.Model):
+    """A time a recruiter offers for an interview; the candidate picks one."""
+    class Status(models.TextChoices):
+        OPEN = "OPEN", "Open"
+        BOOKED = "BOOKED", "Booked"
+        CANCELLED = "CANCELLED", "Cancelled"
+
+    application = models.ForeignKey(Application, on_delete=models.CASCADE, related_name="interview_slots")
+    created_by = models.ForeignKey(User, on_delete=models.SET_NULL, blank=True, null=True, related_name="+")
+    scheduled_date = models.DateField()
+    scheduled_time = models.TimeField()
+    interview_type = models.CharField(max_length=50, choices=Interview.InterviewType.choices, default=Interview.InterviewType.ONLINE)
+    location = models.CharField(max_length=255, blank=True, default="")
+    meeting_link = models.CharField(max_length=255, blank=True, default="")
+    phone_number = models.CharField(max_length=20, blank=True, default="")
+    notes = models.TextField(blank=True, default="")
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.OPEN)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "interview_slots"
+        ordering = ("scheduled_date", "scheduled_time")
+
+
+class JobTemplate(models.Model):
+    """A job form a recruiter saved to start new postings from."""
+    hr = models.ForeignKey(HRProfile, on_delete=models.CASCADE, related_name="job_templates")
+    name = models.CharField(max_length=80)
+    form = models.JSONField(default=dict)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "job_templates"
+        ordering = ("name",)
+        constraints = [models.UniqueConstraint(fields=["hr", "name"], name="unique_template_name_per_hr")]
 
 
 class TwoFactor(models.Model):

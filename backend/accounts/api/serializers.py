@@ -1628,7 +1628,7 @@ class CandidateUserSerializer(serializers.ModelSerializer):
             city = cp.city or ''
             district = getattr(cp, 'district', '') or ''
             address = cp.address or ''
-            display_name = f"{city}, {state}".strip(', ') if (city or state) else address
+            display_name = ', '.join(part for part in (city, state) if part) or address
             if not display_name and not state and not city:
                 return None
             return {

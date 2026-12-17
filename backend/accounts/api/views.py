@@ -3177,6 +3177,11 @@ class CandidateProfileDetailView(APIView):
 
         # Format experiences strictly from DB or extra_data
         formatted_experiences = []
+        # The period as the candidate typed it, kept beside the parsed dates.
+        typed_periods = {
+            item.get('id'): item.get('period')
+            for item in extra_data.get('experiences') or [] if isinstance(item, dict)
+        }
         for exp in db_experiences:
             start_yr = exp.start_date.strftime('%b %Y') if exp.start_date else ''
             end_yr = 'Present' if exp.is_current else (exp.end_date.strftime('%b %Y') if exp.end_date else '')
@@ -3185,7 +3190,7 @@ class CandidateProfileDetailView(APIView):
                 "id": exp.id,
                 "roleTitle": exp.designation or exp.job_title or "",
                 "companyName": exp.company or exp.company_name or "",
-                "period": period_str or "",
+                "period": typed_periods.get(exp.id) or period_str or "",
                 "location": exp.experience_type or "",
                 "description": exp.description or ""
             })
@@ -3342,14 +3347,19 @@ class CandidateProfileDetailView(APIView):
 
         # Update experiences in DB & extra_data
         if 'experiences' in data and isinstance(data['experiences'], list):
+            from ..services.experience import parse_period
             Experience.objects.filter(candidate=candidate_profile).delete()
             saved_exps = []
             for exp_item in data['experiences']:
                 role_title = exp_item.get('roleTitle') or exp_item.get('designation') or ''
                 comp_name = exp_item.get('companyName') or exp_item.get('company') or ''
                 if role_title or comp_name:
+                    start_date, end_date, is_current = parse_period(exp_item.get('period'))
                     new_exp = Experience.objects.create(
                         candidate=candidate_profile,
+                        start_date=start_date,
+                        end_date=end_date,
+                        is_current=is_current,
                         designation=role_title,
                         company=comp_name,
                         description=exp_item.get('description') or '',
@@ -4380,7 +4390,7 @@ class RecruiterApplicationListView(APIView):
             # Full Name, Headline, Location, Phone, Links strictly from live profile
             full_name = (c_profile.full_name if c_profile else None) or (f"{c_user.first_name} {c_user.last_name}".strip() if c_user else '') or (c_user.username if c_user else 'Candidate')
             headline = (c_profile.degree if c_profile else '') or ''
-            location_str = f"{c_profile.city}, {c_profile.state}".strip(', ') if c_profile and (c_profile.city or c_profile.state) else ''
+            location_str = ', '.join(part for part in (c_profile.city, c_profile.state) if part) if c_profile else ''
             phone_str = (c_profile.phone if c_profile else None) or (c_user.phone_number if c_user else '') or ''
             email_str = c_user.email if c_user else ''
             cand_links = (c_profile.extra_data or {}).get('links', {}) if c_profile else {}

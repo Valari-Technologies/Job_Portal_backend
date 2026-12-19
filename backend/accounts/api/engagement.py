@@ -346,14 +346,20 @@ class CandidateEngagementView(APIView):
     permission_classes = (permissions.IsAuthenticated, IsCandidateRole)
 
     def get(self, request):
-        apps = Application.objects.filter(candidate__user=request.user).prefetch_related('messages', 'interview_slots')
+        apps = Application.objects.filter(candidate__user=request.user).prefetch_related('messages', 'interview_slots', 'offers')
         return Response({"applications": {
             str(app.id): {
                 "unread": sum(1 for m in app.messages.all() if not m.is_read and m.sender_id != request.user.id),
                 "slots": [_slot_data(s) for s in open_slots(app)],
+                "offer": _latest_offer_data(app),
             }
             for app in apps
         }})
+
+
+def _latest_offer_data(app):
+    from .offers import offer_summary
+    return offer_summary(app)
 
 
 class CandidateBookSlotView(APIView):

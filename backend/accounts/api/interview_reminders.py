@@ -1,0 +1,27 @@
+import hmac
+
+from decouple import config
+from rest_framework import permissions
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from ..services.interview_reminders import send_due_reminders
+from .offers import expire_overdue_offers
+
+
+class InterviewReminderRunView(APIView):
+    """
+    For a scheduler (for example cron-job.org every 15 minutes). It is switched
+    off until CRON_SECRET is set, and the caller must send the same value.
+    """
+    permission_classes = (permissions.AllowAny,)
+    authentication_classes = ()
+
+    def _run(self, request):
+        secret = config('CRON_SECRET', default='')
+        given = request.headers.get('X-Cron-Secret') or request.query_params.get('key') or ''
+        if not secret or not hmac.compare_digest(secret.encode(), given.encode()):
+            return Response({"detail": "Not found."}, status=404)
+        return Response({"reminded": send_due_reminders(), "expired_offers": expire_overdue_offers()})
+
+    get = post = _run

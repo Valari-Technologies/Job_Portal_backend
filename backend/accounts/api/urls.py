@@ -110,6 +110,9 @@ from .engagement import (
     JobTemplateListView, JobTemplateDetailView,
 )
 from .candidate_search import CandidateSearchView, CandidateContactView, CandidateVisibilityView
+from .talent_pool import TalentFolderListView, TalentFolderDetailView, SavedCandidateView
+from .interview_reminders import InterviewReminderRunView
+from .offers import RecruiterOfferView, CandidateOfferRespondView
 
 urlpatterns = [
     path('admin/analytics/', AdminAnalyticsView.as_view(), name='admin_analytics'),
@@ -440,6 +443,12 @@ urlpatterns = [
     path('recruiter/messages/unread/', RecruiterUnreadMessagesView.as_view(), name='recruiter_unread_messages'),
     path('recruiter/candidate-search/', CandidateSearchView.as_view(), name='candidate_search'),
     path('recruiter/candidate-search/<int:pk>/contact/', CandidateContactView.as_view(), name='candidate_contact'),
+    path('recruiter/applications/<int:pk>/offer/', RecruiterOfferView.as_view(), name='recruiter_offer'),
+    path('candidate/offers/<int:pk>/respond/', CandidateOfferRespondView.as_view(), name='candidate_offer_respond'),
+    path('recruiter/talent-folders/', TalentFolderListView.as_view(), name='talent_folders'),
+    path('recruiter/talent-folders/<int:pk>/', TalentFolderDetailView.as_view(), name='talent_folder_detail'),
+    path('recruiter/saved-candidates/<int:pk>/', SavedCandidateView.as_view(), name='saved_candidate'),
+    path('internal/interview-reminders/', InterviewReminderRunView.as_view(), name='interview_reminders_run'),
     path('recruiter/job-templates/', JobTemplateListView.as_view(), name='job_templates'),
     path('recruiter/job-templates/<int:pk>/', JobTemplateDetailView.as_view(), name='job_template_detail'),
     path('candidate/applications/<int:pk>/messages/', CandidateThreadView.as_view(), name='candidate_thread'),

@@ -4278,6 +4278,11 @@ def application_note_data(note):
     }
 
 
+def _offer_summary(app):
+    from .offers import offer_summary
+    return offer_summary(app)
+
+
 def _recruiter_applications(user):
     """
     Applications this user may see or change: an HR gets only those for their
@@ -4306,7 +4311,7 @@ class RecruiterApplicationListView(APIView):
         ).prefetch_related(
             'interviews', 'messages', 'candidate__experiences', 'candidate__educations',
             'candidate__candidate_skills__skill', 'job__job_skills__skill', 'job__job_locations__location',
-            'recruiter_notes__author'
+            'recruiter_notes__author', 'offers'
         ).order_by('-applied_at')
 
         # Optional filters
@@ -4404,6 +4409,7 @@ class RecruiterApplicationListView(APIView):
                 "match_score": calculate_match_score(app.job, c_profile) if c_profile else None,
                 "current_ctc": app.current_ctc,
                 "notice_period": app.notice_period,
+                "offer": _offer_summary(app),
                 "screening_answers": app.screening_answers or [],
                 "screening_summary": screening_summary(app.screening_answers),
                 "match_details": match_details(app.job, c_profile) if c_profile else None,

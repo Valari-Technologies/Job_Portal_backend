@@ -11,7 +11,7 @@ from rest_framework.views import APIView
 from ..models import HRProfile
 from .permissions import IsHRRole
 
-PREF_KEYS = ('new_applications_email', 'new_applications_in_app')
+PREF_KEYS = ('new_applications_email', 'new_applications_in_app', 'interview_reminders_email', 'interview_reminders_in_app')
 
 
 def hr_wants(hr, key):

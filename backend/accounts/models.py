@@ -1246,6 +1246,8 @@ class Interview(models.Model):
     notes = models.TextField(blank=True, null=True)
     status = models.CharField(max_length=50, choices=Status.choices, default=Status.SCHEDULED)
     result = models.CharField(max_length=50, choices=Result.choices, default=Result.PENDING)
+    # The date and time a reminder was last sent for, so a rescheduled interview is reminded again.
+    reminded_for = models.DateTimeField(blank=True, null=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -1542,6 +1544,56 @@ class JobTemplate(models.Model):
         db_table = "job_templates"
         ordering = ("name",)
         constraints = [models.UniqueConstraint(fields=["hr", "name"], name="unique_template_name_per_hr")]
+
+
+class Offer(models.Model):
+    """A formal job offer a recruiter sends to a selected candidate, who accepts or declines it."""
+    class Status(models.TextChoices):
+        PENDING = "PENDING", "Pending"
+        ACCEPTED = "ACCEPTED", "Accepted"
+        DECLINED = "DECLINED", "Declined"
+        WITHDRAWN = "WITHDRAWN", "Withdrawn"
+        EXPIRED = "EXPIRED", "Expired"
+
+    application = models.ForeignKey(Application, on_delete=models.CASCADE, related_name="offers")
+    created_by = models.ForeignKey(User, on_delete=models.SET_NULL, blank=True, null=True, related_name="+")
+    designation = models.CharField(max_length=150)
+    salary = models.DecimalField(max_digits=12, decimal_places=2)
+    salary_period = models.CharField(max_length=20, default="PER_MONTH")
+    joining_date = models.DateField()
+    expires_on = models.DateField(blank=True, null=True)
+    note = models.TextField(blank=True, default="")
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING)
+    decline_reason = models.TextField(blank=True, default="")
+    responded_at = models.DateTimeField(blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "offers"
+        ordering = ("-id",)
+
+
+class TalentFolder(models.Model):
+    """A named list a recruiter files saved candidates in."""
+    hr = models.ForeignKey(HRProfile, on_delete=models.CASCADE, related_name="talent_folders")
+    name = models.CharField(max_length=60)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "talent_folders"
+        ordering = ("name",)
+
+
+class SavedCandidate(models.Model):
+    """A candidate a recruiter kept for later, optionally inside a folder."""
+    hr = models.ForeignKey(HRProfile, on_delete=models.CASCADE, related_name="saved_candidates")
+    candidate = models.ForeignKey(CandidateProfile, on_delete=models.CASCADE, related_name="saved_by_recruiters")
+    folder = models.ForeignKey(TalentFolder, on_delete=models.SET_NULL, blank=True, null=True, related_name="saved_candidates")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "saved_candidates"
+        constraints = [models.UniqueConstraint(fields=["hr", "candidate"], name="unique_hr_saved_candidate")]
 
 
 class TwoFactor(models.Model):

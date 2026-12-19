@@ -11,7 +11,7 @@ from rest_framework import permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from ..models import CandidateContact, CandidateProfile, HRProfile, Job, Notification
+from ..models import CandidateContact, CandidateProfile, HRProfile, Job, Notification, SavedCandidate
 from ..services.experience import total_years
 from ..services.resume_links import resume_file_url
 from .email_utils import _render_black_bold_html, _resolve_frontend_origin, send_platform_email
@@ -60,7 +60,7 @@ def _place(profile):
     return ', '.join(seen)
 
 
-def _card(profile, contact, request):
+def _card(profile, contact, request, saved=None):
     user = profile.user
     experiences = sorted(profile.experiences.all(), key=lambda e: (not e.is_current, -e.id))
     latest = experiences[0] if experiences else None
@@ -77,6 +77,8 @@ def _card(profile, contact, request):
         "skills": [cs.skill.name for cs in profile.candidate_skills.all()],
         "expected_salary_min": float(profile.expected_salary_min) if profile.expected_salary_min else None,
         "contacted_at": contact.created_at.isoformat() if contact else None,
+        "saved": saved is not None,
+        "folder_id": saved.folder_id if saved else None,
         "contact": None,
     }
     if contact:
@@ -133,6 +135,16 @@ class CandidateSearchView(APIView):
                 Q(city__icontains=location) | Q(state__icontains=location) | Q(location__name__icontains=location)
             )
         contacts = {c.candidate_id: c for c in CandidateContact.objects.filter(hr=hr)}
+        saved = {s.candidate_id: s for s in SavedCandidate.objects.filter(hr=hr)}
+        folder = str(params.get('folder') or '').strip()
+        if folder == 'unfiled':
+            queryset = queryset.filter(id__in=[cid for cid, s in saved.items() if s.folder_id is None])
+        elif folder:
+            if not folder.isdigit():
+                return _bad("Folder must be a number.")
+            queryset = queryset.filter(id__in=[cid for cid, s in saved.items() if s.folder_id == int(folder)])
+        elif params.get('saved') == '1':
+            queryset = queryset.filter(id__in=list(saved))
         if params.get('contacted') == '1':
             queryset = queryset.filter(id__in=list(contacts))
         if max_salary is not None:
@@ -151,7 +163,7 @@ class CandidateSearchView(APIView):
         start = (page - 1) * PAGE_SIZE
         used = CandidateContact.objects.filter(hr=hr, created_at__date=timezone.now().date()).count()
         return Response({
-            "results": [_card(p, contacts.get(p.id), request) for p in profiles[start:start + PAGE_SIZE]],
+            "results": [_card(p, contacts.get(p.id), request, saved.get(p.id)) for p in profiles[start:start + PAGE_SIZE]],
             "total": len(profiles),
             "page": page,
             "page_size": PAGE_SIZE,
@@ -228,7 +240,8 @@ class CandidateContactView(APIView):
         if error:
             print(f"[CONTACT EMAIL ERROR] candidate profile {profile.id}: {error}")
         return Response(
-            {"candidate": _card(profile, contact, request), "email_sent": bool(sent)},
+            {"candidate": _card(profile, contact, request, SavedCandidate.objects.filter(hr=hr, candidate=profile).first()),
+             "email_sent": bool(sent)},
             status=status.HTTP_201_CREATED,
         )
 

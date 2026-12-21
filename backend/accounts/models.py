@@ -907,6 +907,8 @@ class Job(models.Model):
         blank=True,
         null=True
     )
+    # Set once matching candidates have been told about this job.
+    alerts_sent_at = models.DateTimeField(blank=True, null=True)
     published_at = models.DateTimeField(
         blank=True,
         null=True
@@ -1570,6 +1572,28 @@ class Offer(models.Model):
 
     class Meta:
         db_table = "offers"
+        ordering = ("-id",)
+
+
+class InterviewFeedback(models.Model):
+    """A recruiter's scorecard for a candidate after interviewing them. Candidates never see it."""
+    class Recommendation(models.TextChoices):
+        RECOMMENDED = "RECOMMENDED", "Recommended"
+        MAYBE = "MAYBE", "Maybe"
+        NOT_RECOMMENDED = "NOT_RECOMMENDED", "Not recommended"
+
+    application = models.ForeignKey(Application, on_delete=models.CASCADE, related_name="feedback")
+    created_by = models.ForeignKey(User, on_delete=models.SET_NULL, blank=True, null=True, related_name="+")
+    interviewer_name = models.CharField(max_length=80)
+    technical = models.PositiveSmallIntegerField()
+    communication = models.PositiveSmallIntegerField()
+    attitude = models.PositiveSmallIntegerField()
+    recommendation = models.CharField(max_length=20, choices=Recommendation.choices)
+    notes = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "interview_feedback"
         ordering = ("-id",)
 
 

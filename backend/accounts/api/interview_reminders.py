@@ -6,6 +6,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from ..services.interview_reminders import send_due_reminders
+from ..services.job_alerts import send_job_alerts
 from .offers import expire_overdue_offers
 
 
@@ -22,6 +23,10 @@ class InterviewReminderRunView(APIView):
         given = request.headers.get('X-Cron-Secret') or request.query_params.get('key') or ''
         if not secret or not hmac.compare_digest(secret.encode(), given.encode()):
             return Response({"detail": "Not found."}, status=404)
-        return Response({"reminded": send_due_reminders(), "expired_offers": expire_overdue_offers()})
+        return Response({
+            "reminded": send_due_reminders(),
+            "expired_offers": expire_overdue_offers(),
+            "job_alerts": send_job_alerts(),
+        })
 
     get = post = _run

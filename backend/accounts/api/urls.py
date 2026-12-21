@@ -113,6 +113,9 @@ from .candidate_search import CandidateSearchView, CandidateContactView, Candida
 from .talent_pool import TalentFolderListView, TalentFolderDetailView, SavedCandidateView
 from .interview_reminders import InterviewReminderRunView
 from .offers import RecruiterOfferView, CandidateOfferRespondView
+from .feedback import RecruiterFeedbackView, RecruiterFeedbackDeleteView
+from .job_alerts import CandidateJobAlertView
+from .job_ai import RecruiterJobDraftAIView
 
 urlpatterns = [
     path('admin/analytics/', AdminAnalyticsView.as_view(), name='admin_analytics'),
@@ -445,6 +448,10 @@ urlpatterns = [
     path('recruiter/candidate-search/<int:pk>/contact/', CandidateContactView.as_view(), name='candidate_contact'),
     path('recruiter/applications/<int:pk>/offer/', RecruiterOfferView.as_view(), name='recruiter_offer'),
     path('candidate/offers/<int:pk>/respond/', CandidateOfferRespondView.as_view(), name='candidate_offer_respond'),
+    path('recruiter/applications/<int:pk>/feedback/', RecruiterFeedbackView.as_view(), name='recruiter_feedback'),
+    path('recruiter/feedback/<int:pk>/', RecruiterFeedbackDeleteView.as_view(), name='recruiter_feedback_delete'),
+    path('recruiter/jobs/ai-draft/', RecruiterJobDraftAIView.as_view(), name='recruiter_job_ai_draft'),
+    path('candidate/job-alerts/', CandidateJobAlertView.as_view(), name='candidate_job_alerts'),
     path('recruiter/talent-folders/', TalentFolderListView.as_view(), name='talent_folders'),
     path('recruiter/talent-folders/<int:pk>/', TalentFolderDetailView.as_view(), name='talent_folder_detail'),
     path('recruiter/saved-candidates/<int:pk>/', SavedCandidateView.as_view(), name='saved_candidate'),

@@ -129,6 +129,8 @@ def _run_in_background():
         send_due_reminders()
         from ..api.offers import expire_overdue_offers
         expire_overdue_offers()
+        from .job_alerts import send_job_alerts
+        send_job_alerts()
     except Exception as exc:  # never let a reminder problem reach a request
         print(f"[INTERVIEW REMINDER ERROR] {exc}")
     finally:

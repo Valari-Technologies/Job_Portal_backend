@@ -4278,6 +4278,11 @@ def application_note_data(note):
     }
 
 
+def _feedback_summary(app):
+    from .feedback import feedback_summary
+    return feedback_summary(app)
+
+
 def _offer_summary(app):
     from .offers import offer_summary
     return offer_summary(app)
@@ -4311,7 +4316,7 @@ class RecruiterApplicationListView(APIView):
         ).prefetch_related(
             'interviews', 'messages', 'candidate__experiences', 'candidate__educations',
             'candidate__candidate_skills__skill', 'job__job_skills__skill', 'job__job_locations__location',
-            'recruiter_notes__author', 'offers'
+            'recruiter_notes__author', 'offers', 'feedback'
         ).order_by('-applied_at')
 
         # Optional filters
@@ -4410,6 +4415,7 @@ class RecruiterApplicationListView(APIView):
                 "current_ctc": app.current_ctc,
                 "notice_period": app.notice_period,
                 "offer": _offer_summary(app),
+                "feedback_summary": _feedback_summary(app),
                 "screening_answers": app.screening_answers or [],
                 "screening_summary": screening_summary(app.screening_answers),
                 "match_details": match_details(app.job, c_profile) if c_profile else None,

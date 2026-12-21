@@ -2,11 +2,13 @@
 Tells candidates about a newly published job that fits their skills and place.
 
 Each job is announced once. A candidate gets at most a few alerts a day and can
-switch email or in-app alerts off in their settings.
+switch email or in-app alerts off in their settings. During their quiet hours the
+email waits; the in-app notification, which makes no noise, arrives at once.
 """
-from datetime import timedelta
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 from django.utils.html import escape
@@ -16,11 +18,35 @@ IST = ZoneInfo('Asia/Kolkata')
 FRESH = timedelta(hours=48)
 MAX_PER_JOB = 200
 MAX_PER_CANDIDATE_A_DAY = 3
+# What the settings page shows until a candidate changes it.
+DEFAULT_QUIET = {"enabled": True, "from": "22:00", "to": "08:00"}
+HELD = 'job_alert_pending'
 
 
 def alert_prefs(profile):
     saved = (profile.extra_data or {}).get('job_alerts') or {}
     return {"email": saved.get('email', True) is not False, "in_app": saved.get('in_app', True) is not False}
+
+
+def quiet_hours(profile):
+    saved = (profile.extra_data or {}).get('quiet_hours') or {}
+    return {key: saved.get(key, default) for key, default in DEFAULT_QUIET.items()}
+
+
+def is_quiet(profile, now):
+    """Whether this moment (Indian time) falls in the candidate's quiet hours."""
+    quiet = quiet_hours(profile)
+    if not quiet["enabled"]:
+        return False
+    try:
+        start = datetime.strptime(quiet["from"], '%H:%M').time()
+        end = datetime.strptime(quiet["to"], '%H:%M').time()
+    except (TypeError, ValueError):
+        return False
+    clock = now.astimezone(IST).time()
+    if start <= end:
+        return start <= clock < end
+    return clock >= start or clock < end   # the usual case: over midnight
 
 
 def _words(*values):
@@ -58,25 +84,28 @@ def matching_candidates(job):
     return [p for p in profiles if _place_fits(p, job, job_places)]
 
 
-def _announce(job, profile, today, origin):
-    from ..api.email_utils import _render_black_bold_html, send_platform_email
+def _announce(job, profile, now, origin):
     from ..models import CandidateProfile, Notification
 
     prefs = alert_prefs(profile)
     if not prefs["email"] and not prefs["in_app"]:
         return False
+    today = now.astimezone(IST).date().isoformat()
     extra = dict(profile.extra_data or {})
     log = extra.get('job_alert_log') or {}
     count = log.get('count', 0) if log.get('day') == today else 0
     if count >= MAX_PER_CANDIDATE_A_DAY:
         return False
     extra['job_alert_log'] = {'day': today, 'count': count + 1}
+    hold = prefs["email"] and is_quiet(profile, now)
+    if hold:
+        extra[HELD] = [*extra.get(HELD, []), job.id]
     # update() leaves updated_at alone, which recruiter search sorts by.
     CandidateProfile.objects.filter(pk=profile.pk).update(extra_data=extra)
+    profile.extra_data = extra
 
     company = (job.hr.company_name or 'An employer').strip()
     places = ', '.join(jl.location.name for jl in job.job_locations.all())
-    url = f"{origin}/candidate/jobs/{job.id}"
     if prefs["in_app"]:
         Notification.objects.create(
             user=profile.user, notification_type='JOB_ALERT',
@@ -84,29 +113,66 @@ def _announce(job, profile, today, origin):
             message=f"{company} is hiring{' in ' + places if places else ''}. Your skills match this role.",
             reference_type='Job', reference_id=job.id,
         )
-    if prefs["email"]:
-        name = profile.full_name or profile.user.get_full_name() or 'there'
-        rows = [("Job Title", job.title), ("Company", company), ("Location", places),
-                ("Work Mode", job.work_mode.name if job.work_mode else '')]
-        plain = (
-            f"Hello {name},\n\nA new job matches your skills.\n\n"
-            + '\n'.join(f"{k}: {v}" for k, v in rows if v)
-            + f"\n\nView and apply: {url}\n\nTo stop these emails, open your settings: {origin}/candidate/settings\n"
-        )
-        html = _render_black_bold_html(
-            heading="A new job matches your skills",
-            body_paragraphs_html=[
-                f"Hello <strong>{escape(name)}</strong>,",
-                "A job was just posted that fits your profile.",
-                f"<a href=\"{escape(origin)}/candidate/settings\" style=\"color:#000;\">Change your job alert settings</a>",
-            ],
-            details_rows=rows, cta_label="View and Apply", cta_url=url,
-        )
-        _sent, error = send_platform_email(profile.user.email, f"TN Jobz: New job - {job.title} at {company}",
-                                           plain, html_message=html)
-        if error:
-            print(f"[JOB ALERT EMAIL ERROR] job {job.id}, candidate profile {profile.id}: {error}")
+    if prefs["email"] and not hold:
+        _email(job, profile, origin)
     return True
+
+
+def _email(job, profile, origin):
+    from ..api.email_utils import _render_black_bold_html, send_platform_email
+
+    company = (job.hr.company_name or 'An employer').strip()
+    places = ', '.join(jl.location.name for jl in job.job_locations.all())
+    url = f"{origin}/candidate/jobs/{job.id}"
+    name = profile.full_name or profile.user.get_full_name() or 'there'
+    rows = [("Job Title", job.title), ("Company", company), ("Location", places),
+            ("Work Mode", job.work_mode.name if job.work_mode else '')]
+    plain = (
+        f"Hello {name},\n\nA new job matches your skills.\n\n"
+        + '\n'.join(f"{k}: {v}" for k, v in rows if v)
+        + f"\n\nView and apply: {url}\n\nTo stop these emails, open your settings: {origin}/candidate/settings\n"
+    )
+    html = _render_black_bold_html(
+        heading="A new job matches your skills",
+        body_paragraphs_html=[
+            f"Hello <strong>{escape(name)}</strong>,",
+            "A job was just posted that fits your profile.",
+            f"<a href=\"{escape(origin)}/candidate/settings\" style=\"color:#000;\">Change your job alert settings</a>",
+        ],
+        details_rows=rows, cta_label="View and Apply", cta_url=url,
+    )
+    _sent, error = send_platform_email(profile.user.email, f"TN Jobz: New job - {job.title} at {company}",
+                                       plain, html_message=html)
+    if error:
+        print(f"[JOB ALERT EMAIL ERROR] job {job.id}, candidate profile {profile.id}: {error}")
+
+
+def send_held_alerts(now, origin):
+    """Emails the alerts that waited for quiet hours to end, skipping jobs no longer open."""
+    from ..models import CandidateProfile, Job
+
+    today = now.astimezone(IST).date()
+    waiting = CandidateProfile.objects.filter(extra_data__has_key=HELD, user__is_active=True).values_list('pk', flat=True)
+    for pk in list(waiting):
+        with transaction.atomic():
+            # Taking the list under a lock keeps two servers from both sending it.
+            profile = CandidateProfile.objects.select_for_update().get(pk=pk)
+            if is_quiet(profile, now):
+                continue
+            extra = dict(profile.extra_data or {})
+            ids = extra.pop(HELD, [])
+            CandidateProfile.objects.filter(pk=pk).update(extra_data=extra)
+        if not ids or not alert_prefs(profile)["email"]:
+            continue
+        jobs = (
+            Job.objects.filter(pk__in=ids, status=Job.Status.PUBLISHED)
+            .filter(Q(application_deadline__isnull=True) | Q(application_deadline__gte=today))
+            .exclude(applications__candidate=profile)
+            .select_related('hr', 'work_mode')
+            .prefetch_related('job_locations__location')
+        )
+        for job in jobs:
+            _email(job, profile, origin)
 
 
 def send_job_alerts(now=None):
@@ -125,6 +191,7 @@ def send_job_alerts(now=None):
         .prefetch_related('job_skills__skill', 'job_locations__location')
     )
     origin = _resolve_frontend_origin()
+    send_held_alerts(now, origin)
     told = 0
     for job in jobs:
         # Claiming the job first keeps two servers from both announcing it.
@@ -134,6 +201,6 @@ def send_job_alerts(now=None):
         for profile in matching_candidates(job):
             if sent_for_job >= MAX_PER_JOB:
                 break
-            sent_for_job += _announce(job, profile, today.isoformat(), origin)
+            sent_for_job += _announce(job, profile, now, origin)
         told += sent_for_job
     return told

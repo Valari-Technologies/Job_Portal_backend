@@ -17,7 +17,7 @@ from ..models import (
 )
 from ..services.audit_service import log_audit_event
 from ..services.profile_completion import calculate_candidate_profile_completion
-from ..services.match_score import calculate_match_score, match_details
+from ..services.resume_score import resume_fit
 from ..services.screening import clean_questions, evaluate_answers, public_questions, screening_summary
 from ..services.resume_links import is_valid_resume_key, resume_file_url
 from django.conf import settings
@@ -4407,18 +4407,21 @@ class RecruiterApplicationListView(APIView):
             cand_links = (c_profile.extra_data or {}).get('links', {}) if c_profile else {}
             profile_comp_score = calculate_candidate_profile_completion(c_profile, c_user) if c_profile else 0
 
+            # The resume they applied with, scored against this job.
+            fit = resume_fit(app.job, c_profile, app.resume) if c_profile else None
+
             results.append({
                 "id": str(app.id),
                 "job_id": str(app.job_id),
                 "status": app.status,
-                "match_score": calculate_match_score(app.job, c_profile) if c_profile else None,
+                "match_score": fit['score'] if fit else None,
                 "current_ctc": app.current_ctc,
                 "notice_period": app.notice_period,
                 "offer": _offer_summary(app),
                 "feedback_summary": _feedback_summary(app),
                 "screening_answers": app.screening_answers or [],
                 "screening_summary": screening_summary(app.screening_answers),
-                "match_details": match_details(app.job, c_profile) if c_profile else None,
+                "match_details": fit,
                 "recruiter_notes": [application_note_data(n) for n in app.recruiter_notes.all()],
                 "applied_at": app.applied_at.isoformat(),
                 "applied_time": app.applied_at.strftime('%b %d, %Y'),
@@ -5971,7 +5974,7 @@ class RecruiterDashboardView(APIView):
                 "job_title": app.job.title if app.job else "Role",
                 "status": app.status,
                 "applied_at": app.applied_at.isoformat() if app.applied_at else None,
-                "match_score": calculate_match_score(app.job, cand) if cand and app.job else None
+                "match_score": resume_fit(app.job, cand, app.resume)['score'] if cand and app.job else None
             })
 
         # Interviews Today / Upcoming (within today/next 24h)

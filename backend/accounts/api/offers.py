@@ -15,6 +15,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from ..models import Application, ApplicationActivity, ApplicationStatusHistory, Job, Notification, Offer
+from ..services.job_closed import inform_waiting_applicants
 from .email_utils import (
     _render_black_bold_html, _resolve_frontend_origin,
     send_application_lifecycle_email, send_platform_email,
@@ -365,6 +366,7 @@ class CandidateOfferRespondView(APIView):
                         job.status = Job.Status.CLOSED
                         job.closed_at = timezone.now()
                         job.save(update_fields=['status', 'closed_at', 'updated_at'])
+                        inform_waiting_applicants(job, request)
                 else:
                     extra_line = f" {seats['left']} opening(s) left to offer."
             else:

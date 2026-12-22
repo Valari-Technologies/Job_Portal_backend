@@ -11,8 +11,10 @@ from rest_framework import permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from ..services.reply_fill import fill, uses
 from ..models import CandidateContact, CandidateProfile, HRProfile, Job, Notification, SavedCandidate
 from ..services.experience import total_years
+from ..services.resume_score import resume_fit
 from ..services.resume_links import resume_file_url
 from .email_utils import _render_black_bold_html, _resolve_frontend_origin, send_platform_email
 from .permissions import IsCandidateRole, IsHRRole
@@ -20,6 +22,7 @@ from .permissions import IsCandidateRole, IsHRRole
 PAGE_SIZE = 12
 DAILY_CONTACTS = 30
 MAX_MESSAGE = 1000
+SUGGESTIONS = 10
 
 
 def _bad(detail, code=status.HTTP_400_BAD_REQUEST):
@@ -171,6 +174,54 @@ class CandidateSearchView(APIView):
         })
 
 
+class JobSuggestionsView(APIView):
+    """
+    The visible candidates who fit one of the recruiter's live jobs best and
+    have not applied to it. Each shares at least one of the job's skills.
+    """
+    permission_classes = (permissions.IsAuthenticated, IsHRRole)
+
+    def get(self, request, pk):
+        hr = getattr(request.user, 'hr_profile', None)
+        reason = search_block_reason(hr)
+        if reason:
+            return _bad(reason, status.HTTP_403_FORBIDDEN)
+        job = (
+            Job.objects.filter(pk=pk, hr=hr).select_related('work_mode')
+            .prefetch_related('job_skills__skill', 'job_locations__location__parent__parent')
+            .first()
+        )
+        if job is None:
+            return _bad("Job not found.", status.HTTP_404_NOT_FOUND)
+        if job.status != Job.Status.PUBLISHED:
+            return _bad("Suggestions are shown for live jobs only.")
+
+        matches = []
+        has_skills = bool(job.job_skills.all())
+        if has_skills:
+            for profile in _visible().exclude(applications__job=job).order_by('-updated_at', '-id'):
+                # Only candidates whose resume names at least one of the job's skills.
+                fit = resume_fit(job, profile)
+                if fit['matched_skills']:
+                    matches.append((fit['score'], fit['matched_skills'], profile))
+        # The sort is stable, so equal scores keep the most recently updated first.
+        matches.sort(key=lambda match: -match[0])
+        matches = matches[:SUGGESTIONS]
+
+        ids = [profile.id for _score, _skills, profile in matches]
+        contacts = {c.candidate_id: c for c in CandidateContact.objects.filter(hr=hr, candidate_id__in=ids)}
+        saved = {s.candidate_id: s for s in SavedCandidate.objects.filter(hr=hr, candidate_id__in=ids)}
+        used = CandidateContact.objects.filter(hr=hr, created_at__date=timezone.now().date()).count()
+        return Response({
+            "job": {"id": job.id, "title": job.title, "has_skills": has_skills},
+            "results": [
+                {**_card(p, contacts.get(p.id), request, saved.get(p.id)), "match_score": score, "matched_skills": skills}
+                for score, skills, p in matches
+            ],
+            "contacts_left_today": max(0, DAILY_CONTACTS - used),
+        })
+
+
 class CandidateContactView(APIView):
     permission_classes = (permissions.IsAuthenticated, IsHRRole)
 
@@ -193,6 +244,13 @@ class CandidateContactView(APIView):
             job = Job.objects.filter(pk=job_id, hr=hr, status=Job.Status.PUBLISHED).first() if job_id.isdigit() else None
             if job is None:
                 return _bad("Choose one of your live jobs.")
+        if job is None and uses(message, 'job'):
+            return _bad("Choose a job above, or remove {job} from your message.")
+        company = (hr.company_name or 'An employer').strip()
+        message = fill(
+            message, job=job.title if job else '', company=company,
+            name=(profile.full_name or profile.user.get_full_name() or profile.user.username).strip(),
+        )
 
         try:
             with transaction.atomic():
@@ -204,7 +262,6 @@ class CandidateContactView(APIView):
                     return _bad(f"You can contact up to {DAILY_CONTACTS} new candidates a day.",
                                 status.HTTP_429_TOO_MANY_REQUESTS)
                 contact = CandidateContact.objects.create(hr=hr, candidate=profile, job=job, message=message)
-                company = (hr.company_name or 'An employer').strip()
                 Notification.objects.create(
                     user=profile.user,
                     notification_type='RECRUITER_CONTACT',

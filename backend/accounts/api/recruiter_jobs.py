@@ -14,6 +14,7 @@ from rest_framework.views import APIView
 
 from ..models import Department, EmploymentType, Job, JobCategory, WorkMode
 from ..services.audit_service import log_audit_event
+from ..services.job_closed import inform_waiting_applicants, waiting_applications
 from ..services.screening import clean_questions
 from .permissions import IsHRRole
 from .views import (
@@ -241,6 +242,13 @@ class RecruiterJobDetailView(APIView):
 class RecruiterJobCloseView(APIView):
     permission_classes = (permissions.IsAuthenticated, IsHRRole)
 
+    def get(self, request, pk):
+        """How many applicants would be told, so the recruiter knows before closing."""
+        job = _own_job(request.user, pk)
+        if job is None:
+            return _error('Job not found.', status.HTTP_404_NOT_FOUND)
+        return Response({"waiting": waiting_applications(job).count()})
+
     def post(self, request, pk):
         with transaction.atomic():
             job = _own_job(request.user, pk, lock=True)
@@ -251,6 +259,7 @@ class RecruiterJobCloseView(APIView):
             job.status = Job.Status.CLOSED
             job.closed_at = timezone.now()
             job.save(update_fields=['status', 'closed_at', 'updated_at'])
+            informed = inform_waiting_applicants(job, request)
             notify_super_admins_and_moderators(
                 notification_type='JOB_CLOSED',
                 title=f"Job Closed: {job.title}",
@@ -264,4 +273,4 @@ class RecruiterJobCloseView(APIView):
                 target_repr=f"Job #{job.id} - {job.title}", outcome='SUCCESS',
                 description=f"Employer closed job #{job.id}", request=request,
             )
-        return Response({"id": str(job.id), "status": job.status})
+        return Response({"id": str(job.id), "status": job.status, "informed": informed})

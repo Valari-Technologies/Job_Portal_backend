@@ -22,6 +22,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from ..models import HRProfile, PaymentOrder
+from ..services.plan_perks import PERKS
 from .views import _compute_recruiter_commerce_state
 
 logger = logging.getLogger(__name__)
@@ -240,7 +241,7 @@ class PostingPlansView(APIView):
     def get(self, request):
         return Response([
             {"id": plan_id, "formatted_price": f"₹ {plan['price']}", "is_free": False,
-             "recommended": False, **plan}
+             "recommended": False, "listing_days": PERKS[plan_id]["listing_days"], **plan}
             for plan_id, plan in PLANS.items()
         ])
 

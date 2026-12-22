@@ -8,7 +8,7 @@ from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from .match_score import calculate_match_score, match_details
+from .resume_score import resume_fit
 from .screening import screening_summary
 
 IST = ZoneInfo('Asia/Kolkata')
@@ -24,7 +24,7 @@ COLUMNS = (
     ('Location', 22),
     ('Applied Role', 28),
     ('Status', 20),
-    ('Match %', 10),
+    ('Resume Match %', 16),
     ('Matched Skills', 30),
     ('Missing Skills', 30),
     ('All Skills', 36),
@@ -99,8 +99,8 @@ def _education(profile):
 def _row(number, app):
     profile = app.candidate
     user = profile.user
-    details = match_details(app.job, profile) or {}
-    score = calculate_match_score(app.job, profile)
+    details = resume_fit(app.job, profile, app.resume)
+    score = details['score']
     notes = '\n'.join(
         f"{note.created_at.astimezone(IST):%d %b %Y}: {note.text}"
         for note in app.recruiter_notes.all()
@@ -164,7 +164,7 @@ def build_applications_workbook(applications, company_name=''):
         sheet.column_dimensions[get_column_letter(index)].width = width
     sheet.row_dimensions[header_row].height = 26
 
-    centred = {'S.No', 'Status', 'Match %', 'Experience (Yrs)', 'Applied On', 'Screening Match'}
+    centred = {'S.No', 'Status', 'Resume Match %', 'Experience (Yrs)', 'Applied On', 'Screening Match'}
     for number, app in enumerate(applications, start=1):
         row = header_row + number
         for index, value in enumerate(_row(number, app), start=1):

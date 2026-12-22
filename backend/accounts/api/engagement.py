@@ -15,6 +15,7 @@ from ..models import (
     Application, ApplicationMessage, ApplicationStatusHistory, Interview,
     InterviewSlot, JobTemplate, Notification,
 )
+from ..services.reply_fill import fill
 from .email_utils import (
     _render_black_bold_html, _resolve_frontend_origin,
     send_application_lifecycle_email, send_platform_email,
@@ -91,6 +92,7 @@ def _thread(app, viewer):
 
 def _send_from_recruiter(app, sender, text, request):
     """Save a recruiter message. Email only when nothing of theirs is waiting to be read."""
+    text = fill(text, name=_person(app.candidate.user), job=app.job.title, company=_company(app))
     already_waiting = app.messages.filter(is_read=False).exclude(sender_id=app.candidate.user_id).exists()
     message = ApplicationMessage.objects.create(application=app, sender=sender, message=text)
     Notification.objects.create(

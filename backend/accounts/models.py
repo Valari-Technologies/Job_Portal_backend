@@ -611,6 +611,8 @@ class Resume(models.Model):
         blank=True,
         null=True
     )
+    # The words in the file, for scoring. Null until first read, '' if unreadable.
+    extracted_text = models.TextField(blank=True, null=True, editable=False)
     content_type = models.CharField(
         max_length=100,
         blank=True,
@@ -1618,6 +1620,18 @@ class SavedCandidate(models.Model):
     class Meta:
         db_table = "saved_candidates"
         constraints = [models.UniqueConstraint(fields=["hr", "candidate"], name="unique_hr_saved_candidate")]
+
+
+class SavedReply(models.Model):
+    """A message a recruiter saved to use again with other candidates."""
+    hr = models.ForeignKey(HRProfile, on_delete=models.CASCADE, related_name="saved_replies")
+    title = models.CharField(max_length=60)
+    text = models.TextField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "saved_replies"
+        ordering = ("title",)
 
 
 class TwoFactor(models.Model):

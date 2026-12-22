@@ -2378,6 +2378,7 @@ class CandidateJobSerializer(serializers.ModelSerializer):
     is_applied = serializers.SerializerMethodField()
     is_expired = serializers.SerializerMethodField()
     is_featured = serializers.SerializerMethodField()
+    match = serializers.SerializerMethodField()
 
     class Meta:
         model = Job
@@ -2414,9 +2415,18 @@ class CandidateJobSerializer(serializers.ModelSerializer):
             'is_applied',
             'is_expired',
             'is_featured',
+            'match',
             'published_at',
             'created_at',
         )
+
+    def get_match(self, obj):
+        """How the viewer's resume fits this job. Only when the view asks for it (with_match)."""
+        if not self.context.get('with_match'):
+            return None
+        request = self.context.get('request')
+        from ..services.job_match import match_for
+        return match_for(obj, getattr(request, 'user', None), self.context.setdefault('match_state', {}))
 
     def get_is_featured(self, obj):
         return is_featured(obj.plan_id)

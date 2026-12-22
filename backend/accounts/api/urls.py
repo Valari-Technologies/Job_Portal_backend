@@ -116,6 +116,7 @@ from .interview_reminders import InterviewReminderRunView
 from .offers import RecruiterOfferView, CandidateOfferRespondView
 from .feedback import RecruiterFeedbackView, RecruiterFeedbackDeleteView
 from .job_alerts import CandidateJobAlertView
+from .candidate_job_extras import CandidateSimilarJobsView
 from .saved_replies import SavedReplyListView, SavedReplyDetailView
 from .job_ai import RecruiterJobDraftAIView
 
@@ -412,6 +413,7 @@ urlpatterns = [
     path('candidate/resumes/<int:pk>/', CandidateResumeDeleteView.as_view(), name='candidate_resume_delete'),
     path('candidate/jobs/', CandidateJobListView.as_view(), name='candidate_job_list'),
     path('candidate/jobs/<int:pk>/', CandidateJobDetailView.as_view(), name='candidate_job_detail'),
+    path('candidate/jobs/<int:pk>/similar/', CandidateSimilarJobsView.as_view(), name='candidate_job_similar'),
     path('candidate/jobs/<int:pk>/save/', CandidateToggleSavedJobView.as_view(), name='candidate_job_save_toggle'),
     path('candidate/saved-jobs/', CandidateSavedJobListView.as_view(), name='candidate_saved_job_list'),
     path('candidate/applications/', CandidateApplicationListView.as_view(), name='candidate_application_list'),

@@ -3785,6 +3785,10 @@ class CandidateJobListView(generics.ListAPIView):
 
         return queryset
 
+    def get_serializer_context(self):
+        # Ask for the resume match, one resume read for the whole page.
+        return {**super().get_serializer_context(), 'with_match': True}
+
     def list(self, request, *args, **kwargs):
         response = super().list(request, *args, **kwargs)
         user = request.user
@@ -3834,6 +3838,10 @@ class CandidateJobDetailView(generics.RetrieveAPIView):
             Q(status=Job.Status.PUBLISHED, hr__user__is_active=True) |
             Q(status=Job.Status.EXPIRED)
         )
+
+    def get_serializer_context(self):
+        # Ask for the resume match, one resume read for the whole page.
+        return {**super().get_serializer_context(), 'with_match': True}
 
     def retrieve(self, request, *args, **kwargs):
         job = self.get_object()
@@ -3889,6 +3897,10 @@ class CandidateSavedJobListView(generics.ListAPIView):
     def get_queryset(self):
         candidate_profile = self.request.user.candidate_profile
         return SavedJob.objects.filter(candidate=candidate_profile).select_related('job', 'job__hr').order_by('-created_at')
+
+    def get_serializer_context(self):
+        # Ask for the resume match, one resume read for the whole page.
+        return {**super().get_serializer_context(), 'with_match': True}
 
 
 class CandidateApplicationListView(generics.ListAPIView):
@@ -4223,9 +4235,18 @@ class CandidateDashboardView(APIView):
             Q(application_deadline__isnull=True) | Q(application_deadline__gte=today)
         ).exclude(
             id__in=applied_job_ids
-        ).select_related('hr', 'category', 'work_mode').prefetch_related('job_locations', 'job_skills').order_by('-published_at')[:6]
+        ).select_related('hr', 'category', 'work_mode').prefetch_related(
+            'job_locations', 'job_locations__location', 'job_skills', 'job_skills__skill'
+        ).order_by('-published_at')[:40]
 
-        recommended_jobs = CandidateJobSerializer(recommended_jobs_qs, many=True, context={'request': request}).data
+        # The newest open jobs, the best fits for this candidate's resume first. A job
+        # that cannot be scored (no resume, or no skills listed) keeps its place by date.
+        from ..services.job_match import match_for
+        match_context = {'request': request, 'with_match': True, 'match_state': {}}
+        recent_jobs = list(recommended_jobs_qs)
+        score_of = lambda job: (match_for(job, request.user, match_context['match_state']) or {}).get('score')
+        recent_jobs.sort(key=lambda job: -(score_of(job) if score_of(job) is not None else -1))
+        recommended_jobs = CandidateJobSerializer(recent_jobs[:6], many=True, context=match_context).data
 
         # Unread notifications
         unread_notifications = Notification.objects.filter(user=request.user, is_read=False).count()

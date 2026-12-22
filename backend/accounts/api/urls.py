@@ -117,6 +117,7 @@ from .offers import RecruiterOfferView, CandidateOfferRespondView
 from .feedback import RecruiterFeedbackView, RecruiterFeedbackDeleteView
 from .job_alerts import CandidateJobAlertView
 from .candidate_job_extras import CandidateSimilarJobsView
+from .candidate_company import CandidateCompanyView, CandidateProfileTipsView
 from .saved_replies import SavedReplyListView, SavedReplyDetailView
 from .job_ai import RecruiterJobDraftAIView
 
@@ -470,6 +471,8 @@ urlpatterns = [
     path('candidate/engagement/', CandidateEngagementView.as_view(), name='candidate_engagement'),
     path('candidate/interview-slots/<int:pk>/book/', CandidateBookSlotView.as_view(), name='candidate_book_slot'),
     path('candidate/visibility/', CandidateVisibilityView.as_view(), name='candidate_visibility'),
+    path('candidate/companies/<int:pk>/', CandidateCompanyView.as_view(), name='candidate_company'),
+    path('candidate/profile-tips/', CandidateProfileTipsView.as_view(), name='candidate_profile_tips'),
     path('recruiter/commerce/plans/', PostingPlansView.as_view(), name='posting_plans'),
     path('2fa/', TwoFactorView.as_view(), name='two_factor'),
     path('2fa/setup/', TwoFactorSetupView.as_view(), name='two_factor_setup'),

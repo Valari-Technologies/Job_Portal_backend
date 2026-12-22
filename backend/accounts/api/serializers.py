@@ -2474,6 +2474,7 @@ class CandidateJobSerializer(serializers.ModelSerializer):
         extra = hr.extra_data if isinstance(hr.extra_data, dict) else {}
         verification_status = str(getattr(hr, 'verification_status', '') or 'UNSUBMITTED').upper()
         return {
+            'id': hr.id,
             'company_name': self.get_company_name(obj),
             'company_logo': self.get_company_logo(obj),
             'company_initials': self.get_company_initials(obj),

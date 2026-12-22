@@ -221,6 +221,10 @@ def _is_future(day, clock):
     return datetime.combine(day, clock, tzinfo=IST) > datetime.now(IST)
 
 
+def _when(day, clock):
+    return f"{day:%d %b %Y}, {clock:%I:%M %p}"
+
+
 def _has_active_interview(app):
     return Interview.objects.filter(application=app, status__in=ACTIVE_INTERVIEW).exists()
 
@@ -295,16 +299,19 @@ class RecruiterInterviewSlotsView(APIView):
         if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_SLOTS:
             return _bad(f"Offer between 1 and {MAX_SLOTS} time slots.")
         times = []
-        for row in rows:
+        for number, row in enumerate(rows, 1):
             try:
                 day = datetime.strptime(str(row.get('date')), '%Y-%m-%d').date()
                 clock = datetime.strptime(str(row.get('time')), '%H:%M').time()
             except (ValueError, AttributeError):
-                return _bad("Every slot needs a date and a time.")
+                return _bad(f"Time slot {number} needs both a date and a time.")
             if not _is_future(day, clock):
-                return _bad("Slots must be in the future.")
+                return _bad(
+                    f"Time slot {number} ({_when(day, clock)}) has already passed. "
+                    "Choose a later date or time (Indian time)."
+                )
             if (day, clock) in times:
-                return _bad("The same time is listed twice.")
+                return _bad(f"Time slot {number} is the same as time slot {times.index((day, clock)) + 1}. Choose a different time.")
             times.append((day, clock))
 
         extra = {

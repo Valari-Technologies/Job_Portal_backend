@@ -361,6 +361,12 @@ class CandidateAIResumeAnalyzeView(APIView):
                 candidate_name=candidate_name,
                 pdf_path=pdf_path
             )
+        except Exception:
+            logger.exception("Resume analysis failed")
+            return Response(
+                {"success": False, "message": "We could not analyse your resume right now. Please try again."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
         finally:
             if temp_path:
                 os.remove(temp_path)

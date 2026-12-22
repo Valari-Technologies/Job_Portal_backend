@@ -4,11 +4,15 @@ import os
 import re
 import base64
 import zlib
+import time
 import urllib.request
 import urllib.error
 from django.conf import settings
 
 logger = logging.getLogger(__name__)
+
+# Seconds all attempts of one web request may take; the host stops a request at about 30.
+ANALYSIS_BUDGET = 24
 
 GEMINI_MODELS = [
     "gemini-3.5-flash-lite",
@@ -33,9 +37,11 @@ def get_gemini_api_key():
     return key.strip() if key else ''
 
 
-def call_gemini(prompt, system_instruction=None, json_mode=False, timeout=60, pdf_path=None):
+def call_gemini(prompt, system_instruction=None, json_mode=False, timeout=60, pdf_path=None, budget=None):
     """
     Direct HTTPS call to Google Gemini REST API supporting text and inline PDF document inputs.
+    budget: the most seconds all attempts together may take. The host stops a web request
+    after about 30 seconds, so callers on a page pass a budget below that.
     """
     api_key = get_gemini_api_key()
     if not api_key:
@@ -79,11 +85,19 @@ def call_gemini(prompt, system_instruction=None, json_mode=False, timeout=60, pd
     headers = {"Content-Type": "application/json"}
 
     last_error = None
+    started = time.monotonic()
     for model_name in GEMINI_MODELS:
+        attempt_timeout = timeout
+        if budget is not None:
+            left = budget - (time.monotonic() - started)
+            if left < 3:
+                last_error = last_error or "The AI service took too long to answer."
+                break
+            attempt_timeout = min(timeout, left)
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
         try:
             req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=timeout) as response:
+            with urllib.request.urlopen(req, timeout=attempt_timeout) as response:
                 if response.status == 200:
                     resp_data = json.loads(response.read().decode('utf-8'))
                     candidates = resp_data.get('candidates', [])
@@ -379,7 +393,9 @@ Please return a JSON response with the following exact keys:
   ]
 }}
 """
-        res = call_gemini(prompt, system_instruction=system_instruction, json_mode=True, pdf_path=pdf_path)
+        # The PDF is attached only when no text could be taken from it, as it makes the call much slower.
+        res = call_gemini(prompt, system_instruction=system_instruction, json_mode=True,
+                          pdf_path=None if all_items else pdf_path, budget=ANALYSIS_BUDGET)
         if res.get("success"):
             try:
                 raw_json = res["text"].strip()

@@ -104,7 +104,7 @@ class RecruiterJobDraftAIView(APIView):
               'Each question is {"text": under 150 characters, "type": "YES_NO", "NUMBER" or "TEXT", '
               '"expected": "YES" or "NO" for YES_NO, a minimum number for NUMBER, empty for TEXT}.'
         )
-        result = call_gemini(prompt, system_instruction=SYSTEM, json_mode=True, timeout=30)
+        result = call_gemini(prompt, system_instruction=SYSTEM, json_mode=True, timeout=24, budget=24)
         if not result.get('success'):
             print(f"[AI JOB DRAFT ERROR] {result.get('error')}: {str(result.get('message'))[:300]}")
             if result.get('error') in ('NO_API_KEY', 'INVALID_API_KEY'):

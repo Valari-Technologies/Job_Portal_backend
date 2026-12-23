@@ -7,6 +7,7 @@ from rest_framework.views import APIView
 
 from ..services.interview_reminders import send_due_reminders
 from ..services.job_alerts import send_job_alerts
+from ..services.profile_nudges import send_profile_nudges
 from .offers import expire_overdue_offers
 
 
@@ -27,6 +28,7 @@ class InterviewReminderRunView(APIView):
             "reminded": send_due_reminders(),
             "expired_offers": expire_overdue_offers(),
             "job_alerts": send_job_alerts(),
+            "profile_nudges": send_profile_nudges(),
         })
 
     get = post = _run

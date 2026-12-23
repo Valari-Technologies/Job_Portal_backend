@@ -131,6 +131,8 @@ def _run_in_background():
         expire_overdue_offers()
         from .job_alerts import send_job_alerts
         send_job_alerts()
+        from .profile_nudges import send_profile_nudges
+        send_profile_nudges()
     except Exception as exc:  # never let a reminder problem reach a request
         print(f"[INTERVIEW REMINDER ERROR] {exc}")
     finally:

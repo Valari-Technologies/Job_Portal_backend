@@ -1365,6 +1365,7 @@ class EmployerProfileSerializer(serializers.ModelSerializer):
     company_logo = serializers.SerializerMethodField()
     profile_photo = serializers.SerializerMethodField()
     location_details = serializers.SerializerMethodField()
+    verification_reason = serializers.SerializerMethodField()
 
     class Meta:
         model = HRProfile
@@ -1389,11 +1390,23 @@ class EmployerProfileSerializer(serializers.ModelSerializer):
             'location',
             'location_details',
             'verification_status',
+            'verification_reason',
             'trust_level',
             'created_at',
             'updated_at',
         )
-        read_only_fields = ('id', 'user_id', 'email', 'role', 'status', 'verification_status', 'trust_level', 'created_at', 'updated_at')
+        read_only_fields = ('id', 'user_id', 'email', 'role', 'status', 'verification_status', 'verification_reason', 'trust_level', 'created_at', 'updated_at')
+
+    def get_verification_reason(self, obj):
+        # Why the reviewer rejected or suspended the company, so the employer knows what to fix.
+        if str(obj.verification_status or '').upper() not in ('REJECTED', 'SUSPENDED'):
+            return ''
+        row = (
+            obj.verifications.filter(verification_status=obj.verification_status)
+            .exclude(rejection_reason__isnull=True).exclude(rejection_reason='')
+            .order_by('-reviewed_at', '-id').first()
+        )
+        return row.rejection_reason if row else ''
 
     def get_location_details(self, obj):
         loc = getattr(obj, 'location', None)

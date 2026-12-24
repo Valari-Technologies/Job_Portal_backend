@@ -165,6 +165,16 @@ class AdminCreateUserView(generics.CreateAPIView):
             account_name = new_user.get_full_name() or new_user.username or new_user.email
             portal_suffix = "?portal=admin" if is_admin_role else ""
             login_link = f"{frontend_origin}/admin" if is_admin_role else f"{frontend_origin}/login"
+            # Open the login page on the right tab with the details filled in. The values go after
+            # the '#', which the browser never sends to any server or log.
+            from urllib.parse import quote
+            form_bits = []
+            if target_role != User.Role.ADMIN:
+                form_bits.append(f"role={'hr' if target_role == User.Role.HR else 'candidate'}")
+            if not (send_invite or not created_password):
+                form_bits.append(f"email={quote(new_user.email, safe='')}")
+                form_bits.append(f"password={quote(str(created_password), safe='')}")
+            login_link_with_form = f"{login_link}#{'&'.join(form_bits)}" if form_bits else login_link
             forgot_password_link = f"{frontend_origin}/forgot-password{portal_suffix}"
 
             if send_invite or not created_password:
@@ -176,7 +186,7 @@ class AdminCreateUserView(generics.CreateAPIView):
                     f"Your {role_label} account has been created on TN Jobz.\n\n"
                     f"Please click the link below to set your password and log in:\n"
                     f"{setup_link}\n\n"
-                    f"{login_page_label}: {login_link}\n"
+                    f"{login_page_label}: {login_link_with_form}\n"
                     f"This link is valid for 24 hours."
                 )
                 html_message = (
@@ -190,7 +200,7 @@ class AdminCreateUserView(generics.CreateAPIView):
                     f"<p style=\"font-size: 13px; color: #475569;\">Or copy this link: "
                     f"<a href=\"{escape(setup_link)}\" style=\"color: #3B00FF;\">{escape(setup_link)}</a></p>"
                     f"<p style=\"font-size: 13px; color: #475569;\"><strong>{escape(login_page_label)}:</strong> "
-                    f"<a href=\"{escape(login_link)}\" style=\"color: #3B00FF;\">{escape(login_link)}</a></p>"
+                    f"<a href=\"{escape(login_link_with_form)}\" style=\"color: #3B00FF;\">{escape(login_link)}</a></p>"
                     f"</div>"
                 )
                 subject = f"Welcome to TN Jobz — Set Up Your {role_label} Password"
@@ -201,7 +211,7 @@ class AdminCreateUserView(generics.CreateAPIView):
                     f"Login Credentials:\n"
                     f"Email: {new_user.email}\n"
                     f"Password: {created_password}\n"
-                    f"{login_page_label}: {login_link}\n\n"
+                    f"{login_page_label}: {login_link_with_form}\n\n"
                     f"YOU CAN CHANGE THE PASSWORD USING FORGOT PASSWORD\n"
                     f"Click 'Forgot password?' on the {login_page_label} (or visit {forgot_password_link}) "
                     f"to update the password created by the Super Admin.\n"
@@ -216,7 +226,7 @@ class AdminCreateUserView(generics.CreateAPIView):
                     f"<p style=\"margin: 4px 0;\"><strong>Email:</strong> {escape(new_user.email)}</p>"
                     f"<p style=\"margin: 4px 0;\"><strong>Password:</strong> {escape(str(created_password))}</p>"
                     f"<p style=\"margin: 8px 0 4px;\"><strong>{escape(login_page_label)}:</strong> "
-                    f"<a href=\"{escape(login_link)}\" style=\"color: #3B00FF; font-weight: bold;\">{escape(login_link)}</a></p>"
+                    f"<a href=\"{escape(login_link_with_form)}\" style=\"color: #3B00FF; font-weight: bold;\">{escape(login_link)}</a></p>"
                     f"</div>"
                     f"<p style=\"margin: 16px 0; padding: 12px 14px; background: #fef3c7; border: 1px solid #f59e0b; border-radius: 8px; color: #92400e;\">"
                     f"<strong>YOU CAN CHANGE THE PASSWORD USING FORGOT PASSWORD</strong>"

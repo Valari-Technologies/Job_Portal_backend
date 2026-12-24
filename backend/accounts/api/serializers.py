@@ -9,6 +9,7 @@ from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from ..models import (
     Role, UserRole, AdminProfile, CandidateProfile, HRProfile, Education, Experience,
@@ -483,6 +484,12 @@ class CandidateRegisterSerializer(serializers.ModelSerializer):
     def validate_email(self, value):
         email = User.objects.normalize_email(value).lower()
 
+        # A deleted account must not keep its email: free it so the person can sign up again.
+        for deleted_user in User.objects.filter(status=User.Status.DELETED).filter(
+            Q(email__iexact=email) | Q(username__iexact=email)
+        ):
+            release_deleted_user_identity(deleted_user)
+
         # email is not unique at the DB level on AbstractUser, and username is
         # derived from it, so both columns have to be checked.
         if User.objects.filter(email__iexact=email).exists() or \
@@ -500,6 +507,8 @@ class CandidateRegisterSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 "Enter a valid phone number (10 to 15 digits, optionally prefixed with +)."
             )
+        for deleted_user in User.objects.filter(status=User.Status.DELETED, phone_number=phone):
+            release_deleted_user_identity(deleted_user)
         return phone
 
     def validate_agreeToTerms(self, value):

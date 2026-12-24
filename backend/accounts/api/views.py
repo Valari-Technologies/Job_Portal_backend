@@ -573,6 +573,8 @@ class AccountDeleteView(APIView):
         user.status = User.Status.DELETED
         user.is_active = False
         user.save()
+        from .serializers import release_deleted_user_identity
+        release_deleted_user_identity(user)
 
         return Response({
             "success": True,

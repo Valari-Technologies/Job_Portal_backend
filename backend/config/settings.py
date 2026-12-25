@@ -180,7 +180,7 @@ AUTHENTICATION_BACKENDS = [
 
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
-        'rest_framework_simplejwt.authentication.JWTAuthentication',
+        'accounts.authentication.SessionJWTAuthentication',
     ),
     'DEFAULT_THROTTLE_RATES': {
         'password_reset': '5/min',
@@ -190,6 +190,7 @@ REST_FRAMEWORK = {
 SIMPLE_JWT = {
     'ACCESS_TOKEN_LIFETIME': timedelta(days=7),
     'REFRESH_TOKEN_LIFETIME': timedelta(days=30),
+    'TOKEN_REFRESH_SERIALIZER': 'accounts.api.serializers.SessionTokenRefreshSerializer',
 }
 
 CORS_ALLOW_ALL_ORIGINS = True

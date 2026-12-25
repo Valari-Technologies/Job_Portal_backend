@@ -210,6 +210,9 @@ class User(AbstractUser):
         default=Role.CANDIDATE
     )
 
+    # Login tokens issued before this moment are rejected ("Log out other devices").
+    sessions_revoked_at = models.DateTimeField(blank=True, null=True)
+
     phone_number = models.CharField(
         max_length=15,
         blank=True,
@@ -494,7 +497,7 @@ class Education(models.Model):
     field_of_study = models.CharField(
         max_length=150
     )
-    graduation_year = models.IntegerField()
+    graduation_year = models.IntegerField(blank=True, null=True)
     cgpa = models.CharField(
         max_length=20,
         blank=True,

@@ -170,6 +170,9 @@ def apply_job_for_candidate(candidate, job_id, user):
             "message": f"This job is currently {job.get_status_display().lower()} and not accepting applications."
         }
 
+    if job.hr and not job.hr.user.is_active:
+        return {"success": False, "message": "This job is not accepting applications."}
+
     # 2. Check Application Deadline
     today = timezone.now().date()
     if job.application_deadline and job.application_deadline < today:

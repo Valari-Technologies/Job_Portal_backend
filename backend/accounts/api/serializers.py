@@ -9,7 +9,10 @@ from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
 from django.db import IntegrityError, transaction
-from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
+from rest_framework_simplejwt.serializers import TokenObtainPairSerializer, TokenRefreshSerializer
+from rest_framework_simplejwt.exceptions import InvalidToken
+from rest_framework_simplejwt.tokens import RefreshToken
+from ..authentication import is_token_revoked
 from ..models import (
     Role, UserRole, AdminProfile, CandidateProfile, HRProfile, Education, Experience,
     Resume, Skill, CandidateSkill, EmployerVerification, EmployerTrust, Location,
@@ -1021,6 +1024,15 @@ class AdminUserSerializer(serializers.ModelSerializer):
 
 
 
+class SessionTokenRefreshSerializer(TokenRefreshSerializer):
+    def validate(self, attrs):
+        refresh = RefreshToken(attrs['refresh'])
+        user = User.objects.filter(pk=refresh.payload.get('user_id')).first()
+        if user is None or is_token_revoked(user, refresh):
+            raise InvalidToken('This session was logged out. Please sign in again.')
+        return super().validate(attrs)
+
+
 class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
     username_field = 'email'
     
@@ -1707,8 +1719,9 @@ class CandidateUserSerializer(serializers.ModelSerializer):
             except Exception:
                 db_educations = []
             formatted_education = []
+            typed_periods = {e.get('id'): e.get('period') for e in ((cp.extra_data or {}).get('education') or []) if isinstance(e, dict)}
             for edu in db_educations:
-                yr = edu.graduation_year or edu.year_completed or ''
+                yr = typed_periods.get(edu.id) or edu.graduation_year or edu.year_completed or ''
                 formatted_education.append({
                     "id": edu.id,
                     "degree": edu.degree or "",
@@ -2715,7 +2728,7 @@ class CandidateApplicationSubmitSerializer(serializers.Serializer):
         except Job.DoesNotExist:
             raise serializers.ValidationError({"job_id": "Job does not exist."})
 
-        if job.status != Job.Status.PUBLISHED:
+        if job.status != Job.Status.PUBLISHED or (job.hr and not job.hr.user.is_active):
             raise serializers.ValidationError({"job_id": "This job is not active or accepting applications."})
 
         if job.application_deadline and job.application_deadline < timezone.now().date():
@@ -2728,7 +2741,8 @@ class CandidateApplicationSubmitSerializer(serializers.Serializer):
         candidate_profile = request.user.candidate_profile
 
         existing_app = Application.objects.filter(candidate=candidate_profile, job=job).first()
-        raw_app_type = str(attrs.get('application_type') or job.application_type or 'PROFILE_RESUME').upper()
+        # The job decides whether a resume is needed, not the request.
+        raw_app_type = str(job.application_type or 'PROFILE_RESUME').upper()
         if 'SIMPLE' in raw_app_type or 'LOCAL' in raw_app_type:
             app_type = 'SIMPLE_LOCAL'
         else:

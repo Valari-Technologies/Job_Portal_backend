@@ -12,6 +12,7 @@ from .views import (
     CustomTokenObtainPairView,
     UserProfileView,
     ChangePasswordView,
+    LogoutOtherDevicesView,
     AccountDeleteView,
     AdminSettingsView,
     CurrentUserMeView,
@@ -173,6 +174,11 @@ urlpatterns = [
         'employer/notification-preferences/',
         RecruiterNotificationPreferencesView.as_view(),
         name='employer_notification_preferences'
+    ),
+    path(
+        'logout-other-devices/',
+        LogoutOtherDevicesView.as_view(),
+        name='logout_other_devices'
     ),
     path(
         'change-password/',

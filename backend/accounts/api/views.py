@@ -1,6 +1,7 @@
 import functools
 import operator
 import os
+import re
 from zoneinfo import ZoneInfo
 from django.utils import timezone
 from datetime import timedelta
@@ -501,6 +502,20 @@ class CustomTokenObtainPairView(TokenObtainPairView):
     serializer_class = CustomTokenObtainPairSerializer
 
 
+class LogoutOtherDevicesView(APIView):
+    """
+    Ends every other sign-in of this account and gives this device a fresh one.
+    """
+    permission_classes = (permissions.IsAuthenticated,)
+
+    def post(self, request):
+        user = request.user
+        user.sessions_revoked_at = timezone.now().replace(microsecond=0)
+        user.save(update_fields=['sessions_revoked_at', 'updated_at'])
+        refresh = CustomTokenObtainPairSerializer.get_token(user)
+        return Response({"access": str(refresh.access_token), "refresh": str(refresh)})
+
+
 class UserProfileView(generics.RetrieveUpdateAPIView):
     """
     API endpoint to retrieve or update the authenticated user's profile.
@@ -779,6 +794,14 @@ class EmployerProfileView(APIView):
             return Response(
                 {"detail": "You do not have permission to edit this profile."},
                 status=status.HTTP_403_FORBIDDEN
+            )
+        # Same object as request.user, so name/phone changes below show in the response.
+        profile.user = request.user
+
+        if len(str(request.data.get('phone_number') or '')) > 15:
+            return Response(
+                {"detail": "Mobile number must be 15 characters or fewer."},
+                status=status.HTTP_400_BAD_REQUEST
             )
 
         serializer = EmployerProfileSerializer(profile, data=request.data, partial=True, context={'request': request})
@@ -3210,8 +3233,10 @@ class CandidateProfileDetailView(APIView):
 
         # Format education strictly from DB or extra_data
         formatted_education = []
+        # The text the candidate typed, e.g. "2018 - 2022"; the column holds only the end year.
+        typed_periods = {e.get('id'): e.get('period') for e in (extra_data.get('education') or []) if isinstance(e, dict)}
         for edu in db_educations:
-            yr = edu.graduation_year or edu.year_completed or ''
+            yr = typed_periods.get(edu.id) or edu.graduation_year or edu.year_completed or ''
             formatted_education.append({
                 "id": edu.id,
                 "degree": edu.degree or "",
@@ -3394,8 +3419,9 @@ class CandidateProfileDetailView(APIView):
                 deg = edu_item.get('degree') or ''
                 inst = edu_item.get('institution') or edu_item.get('college') or ''
                 if deg or inst:
-                    yr_str = str(edu_item.get('period', '2024')).strip()[:4]
-                    grad_yr = int(yr_str) if yr_str.isdigit() else 2024
+                    # "2018 - 2022" graduated in 2022; no year typed stays empty.
+                    years = re.findall(r'(?:19|20)\d{2}', str(edu_item.get('period') or ''))
+                    grad_yr = int(years[-1]) if years else None
                     new_edu = Education.objects.create(
                         candidate=candidate_profile,
                         degree=deg,
@@ -3668,6 +3694,12 @@ class CandidateResumeFileView(APIView):
             return Response({"detail": "Resume file content not found."}, status=status.HTTP_404_NOT_FOUND)
 
         safe_name = (resume.file_name or 'resume.pdf').replace('"', '')
+        # A renamed resume has no extension, and the download would not open.
+        if not safe_name.lower().endswith(('.pdf', '.doc', '.docx')):
+            safe_name += {
+                'application/msword': '.doc',
+                'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+            }.get(resume.content_type, '.pdf')
         resp = HttpResponse(content_bytes, content_type=resume.content_type or 'application/pdf')
         resp['Content-Disposition'] = f'inline; filename="{safe_name}"'
         resp['Content-Security-Policy'] = 'frame-ancestors *'
@@ -3786,7 +3818,11 @@ class CandidateJobListView(generics.ListAPIView):
         # Filter work mode
         work_mode_param = self.request.query_params.get('work_mode', '').strip() or self.request.query_params.get('workMode', '').strip()
         if work_mode_param:
-            queryset = queryset.filter(Q(work_mode_id=work_mode_param) | Q(work_mode__name__icontains=work_mode_param))
+            # An id (from the admin side) or a name such as "Remote" (from the candidate filter).
+            if work_mode_param.isdigit():
+                queryset = queryset.filter(work_mode_id=int(work_mode_param))
+            else:
+                queryset = queryset.filter(work_mode__name__iexact=work_mode_param)
 
         # Filter job type
         job_type_param = self.request.query_params.get('job_type', '').strip() or self.request.query_params.get('jobType', '').strip()
@@ -3906,7 +3942,12 @@ class CandidateSavedJobListView(generics.ListAPIView):
 
     def get_queryset(self):
         candidate_profile = self.request.user.candidate_profile
-        return SavedJob.objects.filter(candidate=candidate_profile).select_related('job', 'job__hr').order_by('-created_at')
+        applied_job_ids = Application.objects.filter(candidate=candidate_profile).values('job_id')
+        # A published job of a deactivated employer cannot be opened or applied to,
+        # so it is listed only if the candidate had already applied.
+        return SavedJob.objects.filter(candidate=candidate_profile).exclude(
+            Q(job__status=Job.Status.PUBLISHED, job__hr__user__is_active=False) & ~Q(job_id__in=applied_job_ids)
+        ).select_related('job', 'job__hr').order_by('-created_at')
 
     def get_serializer_context(self):
         # Ask for the resume match, one resume read for the whole page.

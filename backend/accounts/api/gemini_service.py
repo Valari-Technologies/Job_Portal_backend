@@ -260,7 +260,12 @@ def extract_pdf_bullets(pdf_path):
     return [it["text"] for it in sections.get("items", []) if it.get("section_type") != "summary"]
 
 
-def analyze_resume_with_ai(resume_data, target_role, job_description=None, candidate_name="Candidate", pdf_path=None):
+def _squash(text):
+    return ' '.join(str(text or '').split()).lower()
+
+
+def analyze_resume_with_ai(resume_data, target_role, job_description=None, candidate_name="Candidate", pdf_path=None,
+                           resume_text=''):
     """
     Analyzes resume data against a target role/job description top-to-bottom.
     1. Professional Summary (top)
@@ -327,8 +332,11 @@ def analyze_resume_with_ai(resume_data, target_role, job_description=None, candi
                         "text": clean_b
                     })
 
+    # A layout that could not be split into sections is still readable as plain text.
+    plain_text = '' if all_items else str(resume_text or '').strip()[:12000]
+
     # With nothing readable in the resume there is nothing to rewrite or score.
-    if not all_items:
+    if not all_items and not plain_text:
         return {
             "source": "fallback",
             "data": {
@@ -342,7 +350,7 @@ def analyze_resume_with_ai(resume_data, target_role, job_description=None, candi
         }
 
     api_key = get_gemini_api_key()
-    if api_key and (all_items or pdf_path):
+    if api_key and (all_items or plain_text or pdf_path):
         system_instruction = (
             "You are an elite Executive Resume Writer and ATS Optimization Specialist. "
             "Your task is to analyze the candidate's resume TOP-TO-BOTTOM (Professional Summary first, then Experience, then Projects) "
@@ -368,7 +376,8 @@ Job Description Context: {jd_clean if jd_clean else 'Analyze against industry st
 
 Candidate's Resume Items (Ordered Top to Bottom):
 {json.dumps(all_items, indent=2)}
-If that list is empty, take the items from the attached PDF, copying originalText exactly. Never add experience that is not in the resume.
+If that list is empty, take up to 12 items (summary, experience and project lines) from {'the resume text below' if plain_text else 'the attached PDF'}, copying originalText exactly. Never add experience that is not in the resume.
+{('Resume text:' + chr(10) + plain_text) if plain_text else ''}
 
 Please return a JSON response with the following exact keys:
 {{
@@ -395,7 +404,7 @@ Please return a JSON response with the following exact keys:
 """
         # The PDF is attached only when no text could be taken from it, as it makes the call much slower.
         res = call_gemini(prompt, system_instruction=system_instruction, json_mode=True,
-                          pdf_path=None if all_items else pdf_path, budget=ANALYSIS_BUDGET)
+                          pdf_path=None if (all_items or plain_text) else pdf_path, budget=ANALYSIS_BUDGET)
         if res.get("success"):
             try:
                 raw_json = res["text"].strip()
@@ -422,6 +431,14 @@ Please return a JSON response with the following exact keys:
                             pass
                         last_brace = raw_json.rfind('}', 0, last_brace)
 
+                if parsed and plain_text:
+                    # Only rewrites of lines that really are in the resume are kept.
+                    source = _squash(plain_text)
+                    parsed["suggestions"] = [
+                        s for s in parsed.get("suggestions") or []
+                        if _squash(s.get("originalText")) and _squash(s.get("originalText")) in source
+                    ]
+
                 if parsed and parsed.get("suggestions"):
                     for s in parsed.get("suggestions", []):
                         s["status"] = "PENDING"
@@ -444,7 +461,7 @@ Please return a JSON response with the following exact keys:
     # Without the AI, report keyword matches only. Nothing is rewritten or invented.
     return {
         "source": "fallback",
-        "data": _keyword_analysis(all_items, target_role_clean, jd_clean, resume_data)
+        "data": _keyword_analysis(all_items or [{"text": plain_text}], target_role_clean, jd_clean, resume_data)
     }
 
 

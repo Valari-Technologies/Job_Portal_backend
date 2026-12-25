@@ -3344,6 +3344,16 @@ class CandidateProfileDetailView(APIView):
         extra_data = candidate_profile.extra_data or {}
 
         data = request.data
+        # Checked before anything is saved, so a refused request changes nothing.
+        links = data.get('links') if isinstance(data.get('links'), dict) else {}
+        for key, label in (('github', 'GitHub'), ('linkedin', 'LinkedIn'), ('portfolio', 'portfolio')):
+            address = str(links.get(key) or '').strip()
+            if address and not re.match(r'^(https?://)?[^\s/?#]+\.[^\s]{2,}$', address, re.IGNORECASE):
+                return Response(
+                    {"detail": f"Enter a valid web address for your {label} link."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
         if 'fullName' in data or 'full_name' in data:
             full_name = data.get('fullName') or data.get('full_name') or ''
             parts = full_name.strip().split(' ')
@@ -3989,7 +3999,10 @@ class CandidateApplicationListView(generics.ListAPIView):
         if tab_param == 'active':
             queryset = queryset.exclude(status__in=['REJECTED', 'WITHDRAWN'])
         elif tab_param == 'interview':
-            queryset = queryset.filter(Q(status__in=['INTERVIEW', 'INTERVIEW_SCHEDULED']) | Q(interviews__isnull=False)).distinct()
+            queryset = queryset.filter(
+                Q(status__in=['INTERVIEW', 'INTERVIEW_SCHEDULED'])
+                | Q(interviews__status__in=['SCHEDULED', 'RESCHEDULED', 'COMPLETED', 'NO_SHOW'])
+            ).distinct()
         elif tab_param == 'selected' or tab_param == 'offered':
             queryset = queryset.filter(status__in=['ACCEPTED', 'SELECTED'])
         elif tab_param == 'rejected':
@@ -4117,7 +4130,9 @@ class CandidateApplicationSummaryView(APIView):
         apps = Application.objects.filter(candidate=candidate_profile)
 
         total_applications = apps.count()
-        interviews_count = Interview.objects.filter(application__candidate=candidate_profile).values('application_id').distinct().count()
+        interviews_count = Interview.objects.filter(application__candidate=candidate_profile).exclude(
+            status=Interview.Status.CANCELLED
+        ).values('application_id').distinct().count()
         rejected_count = apps.filter(status=Application.Status.REJECTED).count()
         selected_count = apps.filter(status__in=[Application.Status.ACCEPTED, Application.Status.SELECTED]).count()
 
@@ -4224,18 +4239,37 @@ class CandidateInterviewRescheduleView(APIView):
         except Interview.DoesNotExist:
             return Response({"detail": "Interview not found or access denied."}, status=status.HTTP_404_NOT_FOUND)
 
-        notes = request.data.get('notes') or request.data.get('reason') or 'Candidate requested reschedule'
+        if interview.status not in (Interview.Status.SCHEDULED, Interview.Status.RESCHEDULED):
+            return Response({"detail": "This interview can no longer be rescheduled."}, status=status.HTTP_400_BAD_REQUEST)
+
+        def sent(*keys):
+            return next((str(request.data.get(k)).strip() for k in keys if str(request.data.get(k) or '').strip()), '')
+
+        reason = sent('reason', 'notes')[:500] or 'Candidate requested reschedule'
+        preferred = ' '.join(filter(None, (sent('preferredDate', 'preferred_date'), sent('preferredTime', 'preferred_time'))))[:60]
+        wanted = f"{reason} (preferred: {preferred})" if preferred else reason
 
         with transaction.atomic():
             interview.status = Interview.Status.RESCHEDULED
-            interview.notes = f"{interview.notes or ''}\nReschedule Request: {notes}".strip()
+            interview.reschedule_request = wanted
             interview.save()
 
             ApplicationMessage.objects.create(
                 application=interview.application,
                 sender=request.user,
-                message=f"Reschedule requested for interview on {interview.scheduled_date}: {notes}"
+                message=f"Reschedule requested for interview on {interview.scheduled_date}: {wanted}"
             )
+
+            job = interview.application.job
+            if job and job.hr and job.hr.user:
+                Notification.objects.create(
+                    user=job.hr.user,
+                    notification_type='INTERVIEW_RESCHEDULE_REQUEST',
+                    title=f"Reschedule requested: {job.title}",
+                    message=f"{candidate_profile.full_name or 'The candidate'} asked to reschedule the interview on {interview.scheduled_date}. {wanted}",
+                    reference_type='Interview',
+                    reference_id=interview.id,
+                )
 
         return Response({
             "message": "Reschedule request submitted successfully.",
@@ -4496,6 +4530,7 @@ class RecruiterApplicationListView(APIView):
                 "match_details": fit,
                 "recruiter_notes": [application_note_data(n) for n in app.recruiter_notes.all()],
                 "applied_at": app.applied_at.isoformat(),
+                "updated_at": app.updated_at.isoformat() if app.updated_at else None,
                 "applied_time": app.applied_at.strftime('%b %d, %Y'),
                 "candidate_note": app.remarks or '',
                 "application_type": app.application_type or 'PROFILE_RESUME',
@@ -4669,6 +4704,8 @@ class RecruiterApplicationScheduleInterviewView(APIView):
         meeting_link = request.data.get('meeting_link', '')
         phone_number = request.data.get('phone_number', '')
         notes = request.data.get('notes', '')
+        round_title = str(request.data.get('round_title') or '').strip()[:120]
+        internal_notes = str(request.data.get('internal_notes') or '')
 
         if not scheduled_date:
             scheduled_date = timezone.now().date().isoformat()
@@ -4717,7 +4754,9 @@ class RecruiterApplicationScheduleInterviewView(APIView):
                 location=location,
                 meeting_link=meeting_link,
                 phone_number=phone_number or (app.candidate.phone if app.candidate else ''),
+                round_title=round_title,
                 notes=notes,
+                internal_notes=internal_notes,
                 status='SCHEDULED'
             )
 
@@ -4782,7 +4821,9 @@ class RecruiterApplicationScheduleInterviewView(APIView):
                 "location": interview.location or "",
                 "meeting_link": interview.meeting_link or "",
                 "phone_number": interview.phone_number or "",
+                "round_title": interview.round_title,
                 "notes": interview.notes or "",
+                "internal_notes": interview.internal_notes,
                 "status": interview.status,
                 "result": interview.result,
                 "created_at": interview.created_at.isoformat() if interview.created_at else "",
@@ -4840,7 +4881,10 @@ class RecruiterInterviewListView(APIView):
                 "location": inv.location or "",
                 "meeting_link": inv.meeting_link or "",
                 "phone_number": inv.phone_number or "",
+                "round_title": inv.round_title,
                 "notes": inv.notes or "",
+                "internal_notes": inv.internal_notes,
+                "reschedule_request": inv.reschedule_request,
                 "status": inv.status,
                 "result": inv.result,
                 "created_at": inv.created_at.isoformat() if inv.created_at else ""
@@ -4857,6 +4901,36 @@ def _parse_interview_time(raw_time):
         except ValueError:
             pass
     return dt_time(10, 0, 0)
+
+
+def _interview_slot(interview):
+    """What the candidate has to know about: whether it is on, and when."""
+    return (
+        interview.status == Interview.Status.CANCELLED,
+        str(interview.scheduled_date),
+        str(interview.scheduled_time),
+    )
+
+
+def _tell_candidate_about_interview(interview):
+    """In-app notice that an interview was moved or cancelled. A pending request is settled by it."""
+    if interview.reschedule_request:
+        interview.reschedule_request = ''
+        interview.save(update_fields=['reschedule_request', 'updated_at'])
+    app = interview.application
+    if not (app and app.candidate and app.candidate.user):
+        return
+    title = app.job.title if app.job else 'your application'
+    if interview.status == Interview.Status.CANCELLED:
+        kind, heading = 'INTERVIEW_CANCELLED', f"Interview Cancelled for {title}"
+        text = f"Your interview for '{title}' on {interview.scheduled_date} has been cancelled."
+    else:
+        kind, heading = 'INTERVIEW_RESCHEDULED', f"Interview Rescheduled for {title}"
+        text = f"Your interview for '{title}' is now on {interview.scheduled_date} at {interview.scheduled_time.strftime('%I:%M %p')}."
+    Notification.objects.create(
+        user=app.candidate.user, notification_type=kind, title=heading, message=text,
+        reference_type='Interview', reference_id=interview.id,
+    )
 
 
 def _sync_application_on_interview_change(interview):
@@ -4905,8 +4979,10 @@ class RecruiterInterviewDetailUpdateView(APIView):
         new_status = request.data.get('status')
         new_result = request.data.get('result')
         notes = request.data.get('notes')
+        internal_notes = request.data.get('internal_notes')
         scheduled_date = request.data.get('scheduled_date')
         scheduled_time = request.data.get('scheduled_time')
+        before = _interview_slot(interview)
 
         with transaction.atomic():
             if new_status:
@@ -4923,15 +4999,22 @@ class RecruiterInterviewDetailUpdateView(APIView):
 
             if notes is not None:
                 interview.notes = str(notes)
+            if internal_notes is not None:
+                interview.internal_notes = str(internal_notes)
             if scheduled_date:
                 interview.scheduled_date = scheduled_date
             if scheduled_time:
                 interview.scheduled_time = _parse_interview_time(scheduled_time)
 
             interview.save()
+            interview.refresh_from_db(fields=['scheduled_date', 'scheduled_time'])
+            changed = _interview_slot(interview) != before
+            if changed:
+                _tell_candidate_about_interview(interview)
             _sync_application_on_interview_change(interview)
 
-        if interview.application:
+        # Only what the candidate can see is worth an email: a private note is not.
+        if interview.application and (changed or notes is not None):
             from .email_utils import send_application_lifecycle_email
             send_application_lifecycle_email(
                 interview.application,
@@ -4995,6 +5078,7 @@ class RecruiterInterviewBulkActionView(APIView):
 
         with transaction.atomic():
             for inv in interviews:
+                before = _interview_slot(inv)
                 if action == 'CANCEL':
                     inv.status = Interview.Status.CANCELLED
                     inv.result = Interview.Result.PENDING
@@ -5009,6 +5093,9 @@ class RecruiterInterviewBulkActionView(APIView):
                     if notes is not None:
                         inv.notes = str(notes)
                 inv.save()
+                inv.refresh_from_db(fields=['scheduled_date', 'scheduled_time'])
+                if _interview_slot(inv) != before:
+                    _tell_candidate_about_interview(inv)
                 _sync_application_on_interview_change(inv)
 
         from .email_utils import send_application_lifecycle_email
@@ -6028,7 +6115,8 @@ class RecruiterDashboardView(APIView):
         shortlisted_count = apps_qs.filter(status='SHORTLISTED').count()
         pending_count = apps_qs.filter(status__in=['APPLIED', 'UNDER_REVIEW']).count()
         interviews_count = interviews_qs.count()
-        hired_count = apps_qs.filter(status='SELECTED').count()
+        month_start = timezone.localtime().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        hired_count = apps_qs.filter(status__in=['SELECTED', 'ACCEPTED'], updated_at__gte=month_start).count()
         # Same credit calculation as the Payments page
         commerce = ((hr_profile.extra_data or {}) if hr_profile else {}).get('commerce') or {}
         job_credits = _compute_recruiter_commerce_state(hr_profile)["available_credits"] if hr_profile else 0

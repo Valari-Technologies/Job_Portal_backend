@@ -12,6 +12,7 @@ from accounts.models import (
     ApplicationStatusHistory, Notification, Resume
 )
 from accounts.api.gemini_service import call_gemini, get_gemini_api_key
+from accounts.services.job_match import open_jobs
 
 logger = logging.getLogger(__name__)
 
@@ -38,16 +39,8 @@ def get_recommended_jobs(candidate, query_text=""):
     Intelligently retrieves and scores active published jobs.
     Returns: (exact_matches, profile_matches, specific_requested, filter_term)
     """
-    today = timezone.now().date()
-    active_jobs = Job.objects.filter(
-        status=Job.Status.PUBLISHED
-    ).filter(
-        Q(application_deadline__isnull=True) | Q(application_deadline__gte=today)
-    ).select_related(
-        'hr', 'category', 'work_mode'
-    ).prefetch_related(
-        'job_skills__skill', 'job_locations__location', 'job_locations__location__parent'
-    ).order_by('-created_at')
+    # The same jobs the jobs page lists: not ones from a closed employer account.
+    active_jobs = open_jobs().prefetch_related('job_locations__location__parent').order_by('-created_at')
 
     # Get already applied job IDs
     applied_job_ids = set(
@@ -208,6 +201,16 @@ def apply_job_for_candidate(candidate, job_id, user):
             "message": (
                 f"📄 A resume is required for **'{job.title}'** at **{job.hr.company_name if job.hr else 'this company'}** (Professional Role).\n\n"
                 f"You haven't uploaded a resume yet. Click **Upload Resume** below to upload your PDF/DOCX right here, then apply!"
+            )
+        }
+
+    # The employer's questions have to be answered by the candidate, which the chat cannot do.
+    if job.screening_questions:
+        return {
+            "success": False,
+            "message": (
+                f"**'{job.title}'** asks a few screening questions. Open the job page to answer them "
+                "and submit your application."
             )
         }
 
@@ -407,7 +410,7 @@ class CandidateAICopilotChatView(APIView):
             prof_data = get_candidate_profile_summary(candidate)
             cand_name = prof_data["full_name"] or (user.first_name or user.username or "there")
             has_resume = Resume.objects.filter(candidate=candidate).exists()
-            active_jobs_count = Job.objects.filter(status=Job.Status.PUBLISHED).count()
+            active_jobs_count = open_jobs().count()
             applications_count = Application.objects.filter(candidate=candidate).count()
 
             live_suggested = []

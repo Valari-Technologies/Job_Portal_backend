@@ -1409,6 +1409,12 @@ class EmployerProfileSerializer(serializers.ModelSerializer):
         )
         read_only_fields = ('id', 'user_id', 'email', 'role', 'status', 'verification_status', 'verification_reason', 'trust_level', 'created_at', 'updated_at')
 
+    def validate_company_phone(self, value):
+        phone = str(value or '').strip()
+        if phone and not PHONE_RE.match(re.sub(r'[\s()\-\.]', '', phone)):
+            raise serializers.ValidationError("Enter a valid company phone number (10 to 15 digits).")
+        return phone
+
     def get_verification_reason(self, obj):
         # Why the reviewer rejected or suspended the company, so the employer knows what to fix.
         if str(obj.verification_status or '').upper() not in ('REJECTED', 'SUSPENDED'):
@@ -2655,6 +2661,7 @@ class CandidateInterviewSerializer(serializers.ModelSerializer):
             'location',
             'meeting_link',
             'phone_number',
+            'round_title',
             'notes',
             'status',
             'result',
@@ -2706,7 +2713,7 @@ class CandidateApplicationDetailSerializer(serializers.ModelSerializer):
         )
 
     def get_interview(self, obj):
-        active_interview = obj.interviews.order_by('-created_at').first()
+        active_interview = obj.interviews.exclude(status=Interview.Status.CANCELLED).order_by('-created_at').first()
         if active_interview:
             return CandidateInterviewSerializer(active_interview).data
         return None

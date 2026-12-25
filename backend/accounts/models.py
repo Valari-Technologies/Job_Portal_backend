@@ -1250,7 +1250,13 @@ class Interview(models.Model):
     location = models.CharField(max_length=255, blank=True, null=True)
     meeting_link = models.CharField(max_length=255, blank=True, null=True)
     phone_number = models.CharField(max_length=20, blank=True, null=True)
+    round_title = models.CharField(max_length=120, blank=True, default="")
+    # Instructions the candidate reads, on screen and in email.
     notes = models.TextField(blank=True, null=True)
+    # The recruiter's own notes. Never sent to the candidate.
+    internal_notes = models.TextField(blank=True, default="")
+    # What the candidate asked for, until the recruiter acts on it.
+    reschedule_request = models.TextField(blank=True, default="")
     status = models.CharField(max_length=50, choices=Status.choices, default=Status.SCHEDULED)
     result = models.CharField(max_length=50, choices=Result.choices, default=Result.PENDING)
     # The date and time a reminder was last sent for, so a rescheduled interview is reminded again.

@@ -13,6 +13,7 @@ from rest_framework import permissions, status
 from accounts.models import CandidateProfile, Job, Resume, Application
 from accounts.api.serializers import ResumeSerializer
 from accounts.api.gemini_service import analyze_resume_with_ai, get_gemini_api_key
+from accounts.services.resume_score import resume_text
 
 logger = logging.getLogger(__name__)
 
@@ -359,7 +360,8 @@ class CandidateAIResumeAnalyzeView(APIView):
                 target_role=target_role,
                 job_description=manual_jd,
                 candidate_name=candidate_name,
-                pdf_path=pdf_path
+                pdf_path=pdf_path,
+                resume_text=resume_text(resume_obj) if resume_obj else ''
             )
         except Exception:
             logger.exception("Resume analysis failed")

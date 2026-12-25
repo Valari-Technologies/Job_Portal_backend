@@ -83,7 +83,7 @@ class RecruiterAnalyticsView(APIView):
 
         per_job = defaultdict(lambda: {'applications': 0, 'shortlisted': 0, 'selected': 0})
         funnel_counts = [0] * len(STAGES)
-        rejected = withdrawn = 0
+        rejected = withdrawn = hired = 0
         hire_days = []
         trend_apps = defaultdict(int)
 
@@ -106,7 +106,9 @@ class RecruiterAnalyticsView(APIView):
             withdrawn += app['status'] == 'WITHDRAWN'
             trend_apps[app['applied_at'].astimezone(IST).date()] += 1
 
+            # Counted on where they are now: a declined or withdrawn offer is not a hire.
             if app['status'] in HIRED_STATUSES:
+                hired += 1
                 hired_at = min((r['created_at'] for r in rows if r['status'] in HIRED_STATUSES), default=None)
                 if hired_at:
                     hire_days.append(max(0.0, (hired_at - app['applied_at']).total_seconds() / 86400))
@@ -187,7 +189,7 @@ class RecruiterAnalyticsView(APIView):
                 'views': total_views,
                 'applications': applied_total,
                 'shortlisted': funnel_counts[2],
-                'hired': funnel_counts[4],
+                'hired': hired,
                 'view_to_apply_rate': _rate(applied_total, total_views),
                 'average_days_to_hire': round(sum(hire_days) / len(hire_days), 1) if hire_days else None,
                 'hires_measured': len(hire_days),

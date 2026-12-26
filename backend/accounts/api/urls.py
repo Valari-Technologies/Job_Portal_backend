@@ -122,6 +122,12 @@ from .candidate_company import CandidateCompanyView, CandidateProfileTipsView
 from .saved_replies import SavedReplyListView, SavedReplyDetailView
 from .job_ai import RecruiterJobDraftAIView
 
+from .employer_deletion import (
+    EmployerDeletionDecisionView,
+    EmployerDeletionRequestListView,
+    EmployerDeletionRequestView,
+)
+
 urlpatterns = [
     path('admin/analytics/', AdminAnalyticsView.as_view(), name='admin_analytics'),
     path('companies/public/', PublicCompanyListView.as_view(), name='public_company_list'),
@@ -490,4 +496,9 @@ urlpatterns = [
     path('recruiter/commerce/razorpay/verify/', RazorpayVerifyPaymentView.as_view(), name='razorpay_verify_payment'),
     path('recruiter/commerce/razorpay/webhook/', RazorpayWebhookView.as_view(), name='razorpay_webhook'),
     path('recruiter/commerce/invoices/<int:pk>/', RecruiterInvoiceDownloadView.as_view(), name='recruiter_invoice_download'),
+
+    # An Admin asks, the Super Admin decides.
+    path('admin/employers/<int:user_id>/delete-request/', EmployerDeletionRequestView.as_view(), name='employer_delete_request'),
+    path('admin/deletion-requests/', EmployerDeletionRequestListView.as_view(), name='deletion_requests'),
+    path('admin/deletion-requests/<int:pk>/decision/', EmployerDeletionDecisionView.as_view(), name='deletion_request_decision'),
 ]

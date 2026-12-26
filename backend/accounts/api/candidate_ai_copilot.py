@@ -12,6 +12,9 @@ from accounts.models import (
     ApplicationStatusHistory, Notification, Resume
 )
 from accounts.api.gemini_service import call_gemini, get_gemini_api_key
+from accounts.api.offers import today as local_today
+from accounts.api.views import notify_super_admins_and_moderators
+from accounts.services import nexiv
 from accounts.services.job_match import open_jobs
 
 logger = logging.getLogger(__name__)
@@ -34,113 +37,88 @@ def _get_candidate_profile(user):
         return None
 
 
-def get_recommended_jobs(candidate, query_text=""):
-    """
-    Intelligently retrieves and scores active published jobs.
-    Returns: (exact_matches, profile_matches, specific_requested, filter_term)
-    """
-    # The same jobs the jobs page lists: not ones from a closed employer account.
-    active_jobs = open_jobs().prefetch_related('job_locations__location__parent').order_by('-created_at')
+def _ai_text(user, prompt, system_instruction):
+    """An AI-written reply, or None when there is no key, the daily limit is used up, or the call fails."""
+    if not get_gemini_api_key() or not nexiv.allow_ai(user, local_today()):
+        return None
+    try:
+        # The host stops a web request after about 30 seconds.
+        result = call_gemini(prompt, system_instruction=system_instruction, budget=20)
+    except Exception as llm_err:
+        logger.warning(f"Gemini conversational reply notice: {llm_err}")
+        return None
+    text = (result.get("text") or "").strip()
+    return text if result.get("success") and text else None
 
-    # Get already applied job IDs
+
+def _candidate_skill_names(candidate):
+    return set(s.skill.name.lower() for s in candidate.candidate_skills.all())
+
+
+def _job_card(job, candidate_skills, applied_job_ids):
+    """One job as the chat window shows it."""
+    job_skills = set(js.skill.name.lower() for js in job.job_skills.all())
+    matched_skills = list(candidate_skills.intersection(job_skills))
+    locations = [jl.location.name for jl in job.job_locations.all()]
+    raw_app_type = str(job.application_type or 'PROFILE_RESUME').upper()
+    return {
+        "id": job.id,
+        "title": job.title,
+        "company": job.hr.company_name if job.hr else "Verified Employer",
+        "location": ", ".join(locations) if locations else "Tamil Nadu",
+        "salary": nexiv.salary_text(job),
+        "work_mode": job.work_mode.name if job.work_mode else "",
+        "experience": f"{job.experience_min or 0}-{job.experience_max or 2} Yrs",
+        "matched_skills": matched_skills,
+        "skills": [js.skill.name for js in job.job_skills.all()[:4]],
+        "already_applied": job.id in applied_job_ids,
+        "resume_required": not ('SIMPLE' in raw_app_type or 'LOCAL' in raw_app_type),
+        "score": len(matched_skills) * 25,
+    }
+
+
+def get_recommended_jobs(candidate, query_text="", search=None):
+    """
+    Open jobs for a search.
+    Returns: (exact_matches, profile_matches, specific_requested, search)
+    """
+    search = search or nexiv.read_search(query_text)
+    # The same jobs the jobs page lists: not ones from a closed employer account.
+    active_jobs = open_jobs().order_by('-created_at')
     applied_job_ids = set(
         Application.objects.filter(candidate=candidate).values_list('job_id', flat=True)
     )
-
-    candidate_skills = set(
-        s.skill.name.lower() for s in candidate.candidate_skills.all()
-    ) if hasattr(candidate, 'candidate_skills') else set()
-
-    # Identify specific search filter terms (e.g. location or specific title/skill)
-    STOP_WORDS = {
-        'job', 'jobs', 'in', 'at', 'for', 'the', 'a', 'an', 'me', 'show', 'find', 'recommend',
-        'matching', 'my', 'skills', 'skill', 'openings', 'opening', 'vacancies', 'vacancy', 'please', 'all',
-        'give', 'look', 'available', 'what', 'whats', "what's", 'who', 'whos', "who's", 'where', 'how', 'why',
-        'when', 'is', 'are', 'am', 'was', 'were', 'do', 'does', 'did', 'can', 'could', 'tell', 'want', 'search',
-        'portal', 'list', 'profile', 'status', 'strength', 'completion', 'detail', 'details', 'about', 'mine', 'to'
-    }
-
-    raw_query = (query_text or "").lower().strip()
-    tokens = [re.sub(r'[^a-zA-Z0-9]', '', t) for t in raw_query.split()]
-    meaningful_tokens = [t for t in tokens if t and t not in STOP_WORDS]
-    filter_term = " ".join(meaningful_tokens).strip()
-    specific_requested = bool(filter_term and len(filter_term) >= 2)
+    candidate_skills = _candidate_skill_names(candidate)
+    words = search['keywords'].split()
+    specific_requested = bool(words) or nexiv.has_filters(search)
 
     exact_matches = []
     profile_matches = []
 
     for job in active_jobs:
-        is_already_applied = job.id in applied_job_ids
+        card = _job_card(job, candidate_skills, applied_job_ids)
+        profile_matches.append(card)
 
-        # Skill match calculation
-        job_skills = set(js.skill.name.lower() for js in job.job_skills.all())
-        matched_skills = list(candidate_skills.intersection(job_skills))
-        skill_score = len(matched_skills) * 25
-
-        # All locations including ancestors (state, district, city)
-        loc_names = []
-        for jl in job.job_locations.all():
-            curr = jl.location
-            while curr:
-                loc_names.append(curr.name.lower())
-                curr = curr.parent
-
-        locations_display = [jl.location.name for jl in job.job_locations.all()]
-        loc_str = ", ".join(locations_display) if locations_display else "Tamil Nadu"
-
-        # Check if this job specifically matches the candidate's query
-        is_query_match = False
+        # Every filter has to pass; any one search word is enough.
+        if not specific_requested or not nexiv.matches_filters(job, search):
+            continue
         query_score = 0
-        if specific_requested:
-            # Check title, skills, company, or any location/state ancestor
-            if any(t in job.title.lower() for t in meaningful_tokens):
+        if words:
+            job_skills = [js.skill.name.lower() for js in job.job_skills.all()]
+            if any(t in job.title.lower() for t in words):
                 query_score += 50
-                is_query_match = True
-            if any(any(t in s for t in meaningful_tokens) for s in job_skills):
+            if any(t in s for t in words for s in job_skills):
                 query_score += 40
-                is_query_match = True
-            if any(any(t in l for t in meaningful_tokens) for l in loc_names):
-                query_score += 50
-                is_query_match = True
-            if job.hr and any(t in (job.hr.company_name or '').lower() for t in meaningful_tokens):
+            if job.hr and any(t in (job.hr.company_name or '').lower() for t in words):
                 query_score += 30
-                is_query_match = True
-
-        total_score = skill_score + query_score
-
-        # Salary formatting
-        salary_str = "Best in industry"
-        if job.salary_min and job.salary_max:
-            salary_str = f"₹{int(job.salary_min):,} - ₹{int(job.salary_max):,}/month"
-        elif job.salary_min:
-            salary_str = f"From ₹{int(job.salary_min):,}/month"
-
-        raw_app_type = str(job.application_type or 'PROFILE_RESUME').upper()
-        resume_required = not ('SIMPLE' in raw_app_type or 'LOCAL' in raw_app_type)
-
-        job_item = {
-            "id": job.id,
-            "title": job.title,
-            "company": job.hr.company_name if job.hr else "Verified Employer",
-            "location": loc_str,
-            "salary": salary_str,
-            "work_mode": job.work_mode.name if job.work_mode else "On-site",
-            "experience": f"{job.experience_min or 0}-{job.experience_max or 2} Yrs",
-            "matched_skills": matched_skills,
-            "skills": [js.skill.name for js in job.job_skills.all()[:4]],
-            "already_applied": is_already_applied,
-            "resume_required": resume_required,
-            "score": total_score
-        }
-
-        if is_query_match:
-            exact_matches.append(job_item)
-        profile_matches.append(job_item)
+            if not query_score:
+                continue
+        exact_matches.append({**card, "score": card["score"] + query_score})
 
     exact_matches.sort(key=lambda x: (not x["already_applied"], x["score"]), reverse=True)
     profile_matches.sort(key=lambda x: (not x["already_applied"], x["score"]), reverse=True)
 
-    return exact_matches[:8], profile_matches[:8], specific_requested, filter_term
+    return exact_matches[:8], profile_matches[:8], specific_requested, search
 
 
 def apply_job_for_candidate(candidate, job_id, user):
@@ -242,6 +220,14 @@ def apply_job_for_candidate(candidate, job_id, user):
                     message=f"{user.get_full_name() or user.username} applied for '{job.title}'.",
                     reference_type='Application',
                     reference_id=application.id
+                )
+                notify_super_admins_and_moderators(
+                    notification_type='APPLICATION_SUBMITTED',
+                    title=f"New Application for {job.title}",
+                    message=f"Candidate '{user.get_full_name() or user.username}' applied for '{job.title}' at '{job.hr.company_name or job.hr.user.email}'.",
+                    reference_type='Application',
+                    reference_id=application.id,
+                    hr_user=job.hr.user,
                 )
             except Exception as notify_err:
                 logger.warning("Could not send recruiter notification: %s", notify_err)
@@ -362,8 +348,28 @@ class CandidateAICopilotChatView(APIView):
                 "suggested_actions": suggested
             })
 
+        history = nexiv.clean_history(request.data.get('history'))
+        context = nexiv.clean_context(request.data.get('context'))
+        kind = None if command_action else nexiv.intent(user_message)
+
+        # Answered straight from the candidate's records, so nothing can be made up.
+        if kind == 'job_fit':
+            return self._job_fit(candidate, user_message, context)
+        if kind == 'interviews':
+            return Response({
+                "reply": nexiv.interviews_answer(candidate, local_today()),
+                "suggested_actions": ["Open Interviews", "Track my applications"]
+            })
+        if kind == 'offers':
+            return Response({
+                "reply": nexiv.offers_answer(candidate),
+                "suggested_actions": ["Open Applications", "Recommend jobs matching my skills"]
+            })
+        if kind == 'saved':
+            return self._saved(candidate)
+
         # 2. DIRECT ACTION EXECUTION: 'TRACK_APPLICATIONS'
-        if command_action == 'TRACK_APPLICATIONS' or any(kw in user_message.lower() for kw in ['track', 'my applications', 'applied jobs', 'status of my']):
+        if command_action == 'TRACK_APPLICATIONS' or (kind != 'career' and any(kw in user_message.lower() for kw in ['track', 'my applications', 'applied jobs', 'status of my'])):
             apps = get_candidate_application_summary(candidate)
             if not apps:
                 reply = "You haven't submitted any job applications yet. Tell me what kind of job you're looking for, and I'll find matching openings for you!"
@@ -425,28 +431,22 @@ class CandidateAICopilotChatView(APIView):
             if not live_suggested:
                 live_suggested = ["Recommend jobs matching my skills", "Track my applications"]
 
-            reply = None
-            if get_gemini_api_key():
-                try:
-                    llm_res = call_gemini(
-                        (
-                            f"Candidate Live Context:\n"
-                            f"- Name: {cand_name}\n"
-                            f"- Profile Completion: {prof_data['profile_completion']}%\n"
-                            f"- Skills: {', '.join(prof_data['skills']) if prof_data['skills'] else 'None added yet'}\n"
-                            f"- Resume Uploaded: {'Yes' if has_resume else 'No'}\n"
-                            f"- Active Platform Jobs: {active_jobs_count}\n"
-                            f"- Submitted Applications: {applications_count}\n\n"
-                            f"User Message: \"{user_message}\"\n\n"
-                            f"Reply naturally, warmly, and directly to the user's message in 1-2 short sentences as Nexiv (TN Jobz AI Career Copilot), "
-                            f"using their real context above without making up any numbers or jobs."
-                        ),
-                        system_instruction="You are Nexiv, the live AI Career Copilot for TN Jobz. Respond naturally to any greeting, thanks, goodbye, or help question using the candidate's live context."
-                    )
-                    if llm_res.get("success") and llm_res.get("text"):
-                        reply = llm_res["text"].strip()
-                except Exception as llm_err:
-                    logger.warning(f"Gemini conversational reply notice: {llm_err}")
+            reply = _ai_text(
+                user,
+                (
+                    f"Candidate Live Context:\n"
+                    f"- Name: {cand_name}\n"
+                    f"- Profile Completion: {prof_data['profile_completion']}%\n"
+                    f"- Skills: {', '.join(prof_data['skills']) if prof_data['skills'] else 'None added yet'}\n"
+                    f"- Resume Uploaded: {'Yes' if has_resume else 'No'}\n"
+                    f"- Active Platform Jobs: {active_jobs_count}\n"
+                    f"- Submitted Applications: {applications_count}\n\n"
+                    f"User Message: \"{user_message}\"\n\n"
+                    f"Reply naturally, warmly, and directly to the user's message in 1-2 short sentences as Nexiv (TN Jobz AI Career Copilot), "
+                    f"using their real context above without making up any numbers or jobs."
+                ),
+                "You are Nexiv, the live AI Career Copilot for TN Jobz. Respond naturally to any greeting, thanks, goodbye, or help question using the candidate's live context."
+            )
 
             if not reply:
                 if is_thanks:
@@ -477,7 +477,7 @@ class CandidateAICopilotChatView(APIView):
             'my profile', 'profile status', 'profile strength', 'profile completion', 'finish my profile',
             'complete my profile', 'my experience', 'my education', 'about me', 'who am i', 'my details',
             'how is my profile', 'view my profile'
-        ])
+        ]) and not re.search(r'\bjobs?\b|\brecommend', lower_msg)
 
         if is_profile_query:
             prof_data = get_candidate_profile_summary(candidate)
@@ -504,175 +504,179 @@ class CandidateAICopilotChatView(APIView):
                 suggested = ["Recommend jobs matching my skills", "Complete Profile", "Track my applications"]
 
             # Enhance with Gemini if available
-            if get_gemini_api_key():
-                try:
-                    llm_prompt = (
-                        f"Candidate Name: {cand_name}\n"
-                        f"User asked: {user_message}\n"
-                        f"Candidate Profile Data:\n"
-                        f"- Profile Completion: {prof_data['profile_completion']}%\n"
-                        f"- Skills: {', '.join(prof_data['skills']) if prof_data['skills'] else 'No skills added yet'}\n"
-                        f"- Total Experience: {prof_data['experience_total']} years\n"
-                        f"- Missing sections: {', '.join(prof_data['missing_sections']) if prof_data['missing_sections'] else 'None'}\n\n"
-                        f"Answer the user's question directly, accurately, and politely (under 3 sentences). "
-                        f"If their profile is incomplete or has no skills, clearly explain that they need to complete their profile (mentioning their current completion %) to unlock accurate job matching."
-                    )
-                    llm_res = call_gemini(
-                        llm_prompt,
-                        system_instruction="You are Nexiv, the intelligent AI Career Assistant for TN Jobz. Helpful, polite, and practical assistant for job candidates. You understand English and Tamil."
-                    )
-                    if llm_res.get("success") and llm_res.get("text"):
-                        reply = llm_res["text"].strip()
-                except Exception as llm_err:
-                    logger.warning(f"Gemini conversational profile reply notice: {llm_err}")
+            llm_prompt = (
+                f"Candidate Name: {cand_name}\n"
+                f"User asked: {user_message}\n"
+                f"Candidate Profile Data:\n"
+                f"- Profile Completion: {prof_data['profile_completion']}%\n"
+                f"- Skills: {', '.join(prof_data['skills']) if prof_data['skills'] else 'No skills added yet'}\n"
+                f"- Total Experience: {prof_data['experience_total']} years\n"
+                f"- Missing sections: {', '.join(prof_data['missing_sections']) if prof_data['missing_sections'] else 'None'}\n\n"
+                f"Answer the user's question directly, accurately, and politely (under 3 sentences). "
+                f"If their profile is incomplete or has no skills, clearly explain that they need to complete their profile (mentioning their current completion %) to unlock accurate job matching."
+            )
+            reply = _ai_text(
+                user, llm_prompt,
+                "You are Nexiv, the intelligent AI Career Assistant for TN Jobz. Helpful, polite, and practical assistant for job candidates. You understand English and Tamil."
+            ) or reply
 
             return Response({
                 "reply": reply,
                 "suggested_actions": suggested
             })
 
+        if kind == 'career':
+            return self._career(candidate, user_message, history)
+
         # 4. DIRECT ACTION EXECUTION: 'APPLY_JOB' by natural language
         if lower_msg.startswith("apply") or "apply to" in lower_msg or "apply for" in lower_msg:
-            exact_m, prof_m, _, _ = get_recommended_jobs(candidate, query_text=lower_msg.replace("apply", "").replace("to", "").replace("for", ""))
-            jobs = exact_m if exact_m else prof_m
-            unapplied = [j for j in jobs if not j["already_applied"]]
+            return self._offer_to_apply(candidate, user_message, context)
 
-            if target_job_id:
-                apply_res = apply_job_for_candidate(candidate, target_job_id, user)
-                return Response({
-                    "reply": f"🎉 {apply_res['message']}" if apply_res["success"] else f"⚠️ {apply_res['message']}",
-                    "action_result": apply_res
-                })
+        # 5. Default: job search, remembering the last one for "only remote ones"
+        asked = nexiv.read_search(user_message)
+        search = nexiv.follow_up(user_message, asked, context['search'])
+        if search is asked and nexiv.looks_like_question(user_message, asked):
+            return self._career(candidate, user_message, history)
 
-            if unapplied:
-                top_job = unapplied[0]
-                reply = (
-                    f"I found a great match: **{top_job['title']}** at **{top_job['company']}** ({top_job['location']}).\n\n"
-                    f"Would you like me to submit your application now?"
-                )
-                return Response({
-                    "reply": reply,
-                    "confirmation_required": True,
-                    "target_job": top_job,
-                    "suggested_actions": [f"Confirm Apply: {top_job['title']}", "Show other options"]
-                })
-            else:
-                return Response({
-                    "reply": "I couldn't find an open job matching that exact title. Here are current top opportunities matching your profile:",
-                    "recommended_jobs": jobs[:4]
-                })
-
-        # 5. Default: Intelligent search & personalized recommendations
-        exact_matches, profile_matches, specific_requested, filter_term = get_recommended_jobs(candidate, query_text=user_message)
+        exact_matches, profile_matches, specific_requested, search = get_recommended_jobs(candidate, search=search)
         prof_data = get_candidate_profile_summary(candidate)
         has_skills = prof_data["has_skills"]
-        skills_str = ", ".join(prof_data["skills"][:4]) if has_skills else ""
+        skills_str = ", ".join(prof_data["skills"][:4])
         candidate_name = prof_data["full_name"]
 
-        if specific_requested:
-            filter_title = filter_term.title()
-            if exact_matches:
-                recommended = exact_matches
-                unapplied_count = sum(1 for j in recommended if not j['already_applied'])
+        if specific_requested and exact_matches:
+            recommended = exact_matches
+            label = nexiv.describe(search)
+            unapplied = [j for j in recommended if not j['already_applied']]
+            if unapplied:
                 reply = (
-                    f"I found **{unapplied_count} active job opening(s)** matching **{filter_title}** for you.\n\n"
-                    f"You can click **Apply with Nexiv** on any card below, or simply tell me *'Apply to {recommended[0]['title']}'*."
-                )
-                llm_prompt = (
-                    f"Candidate Name: {candidate_name}\n"
-                    f"Candidate Skills: {skills_str if has_skills else 'No skills added yet'}\n"
-                    f"Candidate requested: {user_message}\n"
-                    f"Status: Found {len(exact_matches)} active job opening(s) specifically matching '{filter_title}':\n"
-                    f"{json.dumps([{'title': j['title'], 'company': j['company'], 'location': j['location'], 'salary': j['salary']} for j in recommended[:3]])}\n\n"
-                    f"Write a friendly, professional response (under 3 sentences) confirming these matching jobs in {filter_title} and encouraging them to apply."
+                    f"I found **{len(unapplied)}** open {label} for you.\n\n"
+                    f"You can click **Apply with Nexiv** on a card below, or tell me *'Apply to {unapplied[0]['title']}'*."
                 )
             else:
-                # No active jobs match the requested location/role/skill!
-                recommended = profile_matches
-                if has_skills:
-                    reply = (
-                        f"Currently, there are no active job openings matching **{filter_title}** on the platform.\n\n"
-                        f"However, I analyzed your profile and skills in **{skills_str}**, and found these top alternative opportunities for you in other locations:"
-                    )
-                    llm_prompt = (
-                        f"Candidate Name: {candidate_name}\n"
-                        f"Candidate Skills: {skills_str}\n"
-                        f"Candidate requested: {user_message}\n"
-                        f"Status: Currently, there are NO active job openings matching '{filter_title}' on the platform.\n"
-                        f"Alternative jobs matching candidate profile: {json.dumps([{'title': j['title'], 'company': j['company'], 'location': j['location'], 'salary': j['salary']} for j in recommended[:3]])}\n\n"
-                        f"Write a friendly, polite, transparent response (under 3 sentences):\n"
-                        f"1. Clearly state that there are currently no active job openings in '{filter_title}'.\n"
-                        f"2. Explain that you analyzed their profile and skills ({skills_str}), and found matching alternative opportunities in other locations.\n"
-                        f"3. Encourage them to explore or apply for these available opportunities."
-                    )
-                else:
-                    reply = (
-                        f"Currently, there are no active job openings matching **{filter_title}** on the platform.\n\n"
-                        f"Also, you haven't added your skills to your profile yet (your profile completion is currently **{prof_data['profile_completion']}%**). "
-                        f"In the meantime, here are top active openings available across other locations:"
-                    )
-                    llm_prompt = (
-                        f"Candidate Name: {candidate_name}\n"
-                        f"Candidate Profile: No skills added yet (Profile Completion: {prof_data['profile_completion']}%)\n"
-                        f"Candidate requested: {user_message}\n"
-                        f"Status: Currently, there are NO active job openings matching '{filter_title}'.\n"
-                        f"Alternative platform jobs: {json.dumps([{'title': j['title'], 'company': j['company'], 'location': j['location'], 'salary': j['salary']} for j in recommended[:3]])}\n\n"
-                        f"Write a friendly, transparent response (under 3 sentences):\n"
-                        f"1. State that there are currently no active openings in '{filter_title}'.\n"
-                        f"2. Note that their profile has no skills added yet (at {prof_data['profile_completion']}% completion) and advise completing their profile for accurate recommendations.\n"
-                        f"3. Present the alternative jobs available on the platform."
-                    )
-        else:
-            # General profile recommendations
+                reply = f"You have already applied to every open match for **{label}**."
+        elif specific_requested:
             recommended = profile_matches
-            if not has_skills:
+            reply = f"There are no open **{nexiv.describe(search)}** right now."
+            if recommended:
+                reply += " Here are other openings you could look at:"
+        else:
+            recommended = profile_matches
+            unapplied_count = sum(1 for j in recommended if not j['already_applied'])
+            if not recommended:
+                reply = "There are no open jobs right now. Please check again later."
+            elif not has_skills:
                 reply = (
                     f"Hi **{candidate_name}**, you haven't added any skills to your profile yet (your profile completion is at **{prof_data['profile_completion']}%**)!\n\n"
-                    f"To get accurate job recommendations tailored to your expertise, please add your skills in your **Profile**.\n\n"
-                    f"In the meantime, here are the top active job openings currently available on the platform:"
-                )
-                llm_prompt = (
-                    f"Candidate Name: {candidate_name}\n"
-                    f"Candidate Profile: No skills added yet (Profile completion: {prof_data['profile_completion']}%)\n"
-                    f"Candidate message: {user_message}\n"
-                    f"Available platform jobs: {json.dumps([{'title': j['title'], 'company': j['company'], 'location': j['location'], 'salary': j['salary']} for j in recommended[:3]])}\n\n"
-                    f"Write a friendly response (under 3 sentences) explaining that they haven't added skills yet (mentioning {prof_data['profile_completion']}% completion) and advising them to complete their profile for tailored matching, while introducing the active platform openings."
+                    f"To get accurate job recommendations, please add your skills in your **Profile**.\n\n"
+                    f"In the meantime, here are the newest openings on the platform:"
                 )
             else:
-                unapplied_count = sum(1 for j in recommended if not j['already_applied'])
                 reply = (
-                    f"Based on your profile, skills in **{skills_str}**, and preferences, I found **{unapplied_count} matching job opening(s)** for you.\n\n"
-                    f"You can click **Apply with Nexiv** on any card below, or simply tell me *'Apply to {recommended[0]['title']}'*."
-                )
-                llm_prompt = (
-                    f"Candidate Name: {candidate_name}\n"
-                    f"Candidate Skills: {skills_str}\n"
-                    f"Candidate message: {user_message}\n"
-                    f"Active recommended jobs: {json.dumps([{'title': j['title'], 'company': j['company'], 'location': j['location'], 'salary': j['salary']} for j in recommended[:3]])}\n\n"
-                    f"Give a friendly, direct, concise answer (under 3 sentences) highlighting how these jobs match their skills ({skills_str}) and invite them to apply."
+                    f"Based on your profile and your skills in **{skills_str}**, I found **{unapplied_count} job opening(s)** for you.\n\n"
+                    f"You can click **Apply with Nexiv** on a card below, or ask *'Why does the first one suit me?'*"
                 )
 
-        # Enhance reply with Gemini LLM if API key is present
-        if llm_prompt and get_gemini_api_key():
-            try:
-                llm_res = call_gemini(
-                    llm_prompt,
-                    system_instruction="You are Nexiv, the intelligent AI Career Assistant for TN Jobz. Helpful, polite, and practical assistant for job candidates. You understand English and Tamil."
-                )
-                if llm_res.get("success") and llm_res.get("text"):
-                    reply = llm_res["text"].strip()
-            except Exception as llm_err:
-                logger.warning(f"Gemini conversational reply notice: {llm_err}")
-
-        suggested = ["Complete Profile", "Track my applications"] if not has_skills else ["Track my applications", "Show my applications"]
-        if specific_requested and filter_term != "tamil nadu":
-            suggested.insert(0, "Jobs in Tamil Nadu")
-        elif not specific_requested and has_skills:
-            suggested.insert(0, f"Apply to {recommended[0]['title']}" if recommended else "Jobs in Tamil Nadu")
+        suggested = ["Track my applications"] if has_skills else ["Complete Profile", "Track my applications"]
+        if recommended:
+            suggested = ["Why does the first one suit me?", "Only remote ones"] + suggested
 
         return Response({
             "reply": reply,
             "recommended_jobs": recommended,
+            "search": search,
             "suggested_actions": suggested
         })
 
+    def _career(self, candidate, message, history):
+        facts = get_candidate_profile_summary(candidate)
+        lines = (
+            f"- Name: {facts['full_name']}\n"
+            f"- Skills: {', '.join(facts['skills']) or 'none added'}\n"
+            f"- Experience: {facts['experience_total']} year(s)\n"
+            f"- Degree: {facts['degree'] or 'not added'}"
+        )
+        reply = _ai_text(candidate.user, nexiv.career_prompt(message, history, lines), nexiv.CAREER_SYSTEM)
+        if not reply:
+            reply = (
+                "I can't answer that question right now. I can still find jobs, show your interviews, offers "
+                "and saved jobs, or explain how your resume matches a job."
+            )
+        return Response({
+            "reply": reply,
+            "suggested_actions": ["Recommend jobs matching my skills", "When is my interview?"]
+        })
+
+    def _job_fit(self, candidate, message, context):
+        job = nexiv.pick_job(candidate, message, context)
+        if not job:
+            return Response({
+                "reply": "Which job? Ask me to recommend jobs first, or open a job and ask again.",
+                "suggested_actions": ["Recommend jobs matching my skills"]
+            })
+        reply, needs_resume = nexiv.job_fit_answer(candidate, job)
+        applied = set(Application.objects.filter(candidate=candidate).values_list('job_id', flat=True))
+        can_apply = job.id not in applied and open_jobs().filter(pk=job.pk).exists()
+        suggested = ["Upload Resume"] if needs_resume else []
+        if can_apply:
+            suggested.append(f"Apply to {job.title}")
+        suggested.append("Show other options" if can_apply else "Track my applications")
+        return Response({
+            "reply": reply,
+            "recommended_jobs": [_job_card(job, _candidate_skill_names(candidate), applied)] if can_apply else None,
+            "suggested_actions": suggested
+        })
+
+    def _saved(self, candidate):
+        jobs, closed = nexiv.saved_jobs(candidate)
+        applied = set(Application.objects.filter(candidate=candidate).values_list('job_id', flat=True))
+        if jobs:
+            reply = f"You have **{len(jobs)}** saved job(s) still open."
+        else:
+            reply = "You have no open saved jobs. Tap the bookmark on a job to save it."
+        if closed:
+            reply += f" {closed} saved job(s) no longer accept applications."
+        skills = _candidate_skill_names(candidate)
+        return Response({
+            "reply": reply,
+            "recommended_jobs": [_job_card(job, skills, applied) for job in jobs[:8]],
+            "suggested_actions": ["Why does the first one suit me?"] if jobs else ["Recommend jobs matching my skills"]
+        })
+
+    def _offer_to_apply(self, candidate, message, context):
+        """Finds the job the candidate means and asks before sending anything."""
+        text = message.lower()
+        refers = re.search(r'\b(this|that|it|first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th|last)\b', text)
+        job = nexiv.pick_job(candidate, message, context)
+        named = bool(job and re.search(r'(?<![a-z0-9])' + re.escape(job.title.lower()) + r'(?![a-z0-9])', text))
+        applied = set(Application.objects.filter(candidate=candidate).values_list('job_id', flat=True))
+
+        if job and (named or refers):
+            if job.id in applied:
+                return Response({
+                    "reply": f"You have already applied for **{job.title}** at **{nexiv.company_name(job)}**.",
+                    "suggested_actions": ["Track my applications", "Show other options"]
+                })
+            card = _job_card(job, _candidate_skill_names(candidate), applied)
+        else:
+            words = re.sub(r'\b(apply|to|for|the|a|job|now|please|me)\b', ' ', text)
+            exact, _, _, _ = get_recommended_jobs(candidate, query_text=words)
+            unapplied = [j for j in exact if not j["already_applied"]]
+            if not unapplied:
+                recommended = get_recommended_jobs(candidate)[1][:4]
+                return Response({
+                    "reply": "I couldn't find an open job matching that. Here are current openings:",
+                    "recommended_jobs": recommended,
+                    "suggested_actions": ["Track my applications"]
+                })
+            card = unapplied[0]
+
+        return Response({
+            "reply": (
+                f"I found **{card['title']}** at **{card['company']}** ({card['location']}).\n\n"
+                f"Would you like me to submit your application now?"
+            ),
+            "confirmation_required": True,
+            "target_job": card,
+            "suggested_actions": ["Show other options"]
+        })

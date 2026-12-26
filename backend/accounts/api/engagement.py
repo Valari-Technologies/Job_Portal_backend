@@ -20,7 +20,7 @@ from .email_utils import (
     _render_black_bold_html, _resolve_frontend_origin,
     send_application_lifecycle_email, send_platform_email,
 )
-from .permissions import IsAdminRole, IsCandidateRole, IsHRRole
+from .permissions import IsSuperAdminRole, IsCandidateRole, IsHRRole
 from .recruiter_applications import MAX_BULK, _ids
 from .recruiter_settings import hr_wants
 from .views import _recruiter_applications, notify_super_admins_and_moderators
@@ -111,7 +111,7 @@ def _send_from_recruiter(app, sender, text, request):
 
 
 class RecruiterThreadView(APIView):
-    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsAdminRole)
+    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsSuperAdminRole)
 
     def _app(self, request, pk):
         return _with_people(_recruiter_applications(request.user).filter(pk=pk)).first()
@@ -183,7 +183,7 @@ class RecruiterUnreadMessagesView(APIView):
 
 class RecruiterBulkMessageView(APIView):
     """The same message to several applicants; each gets it in their own thread."""
-    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsAdminRole)
+    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsSuperAdminRole)
 
     def post(self, request):
         text, problem = _clean_message(request.data.get('message'))
@@ -271,7 +271,7 @@ def _email_slots(app, slots, request):
 
 
 class RecruiterInterviewSlotsView(APIView):
-    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsAdminRole)
+    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsSuperAdminRole)
 
     def _app(self, request, pk):
         return _with_people(_recruiter_applications(request.user).filter(pk=pk)).first()

@@ -1831,9 +1831,21 @@ class EmployerUserSerializer(serializers.ModelSerializer):
     trust_level = serializers.CharField(source='hr_profile.trust_level', read_only=True)
     location = LocationSerializer(source='hr_profile.location', read_only=True)
 
+    deletion_request = serializers.SerializerMethodField()
+
+    def get_deletion_request(self, obj):
+        latest = next(iter(obj.deletion_requests.all()), None)
+        if not latest or latest.status not in ('PENDING', 'REJECTED'):
+            return None
+        return {
+            'id': latest.id, 'status': latest.status, 'reason': latest.reason,
+            'note': latest.decision_note, 'created_at': latest.created_at,
+        }
+
     class Meta:
         model = User
         fields = (
+            'deletion_request',
             'id',
             'username',
             'email',
@@ -2504,7 +2516,7 @@ class CandidateJobSerializer(serializers.ModelSerializer):
         if not loc_str:
             loc_str = hr.company_address or ''
         extra = hr.extra_data if isinstance(hr.extra_data, dict) else {}
-        verification_status = str(getattr(hr, 'verification_status', '') or 'UNSUBMITTED').upper()
+        verification_status = str(getattr(hr, 'verification_status', '') or 'PENDING').upper()
         return {
             'id': hr.id,
             'company_name': self.get_company_name(obj),
@@ -2665,6 +2677,8 @@ class CandidateInterviewSerializer(serializers.ModelSerializer):
             'notes',
             'status',
             'result',
+            # The candidate's own request, cleared when the employer moves or cancels the interview.
+            'reschedule_request',
             'created_at',
             'updated_at',
         )

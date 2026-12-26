@@ -39,7 +39,8 @@ from rest_framework_simplejwt.views import TokenObtainPairView
 from django.contrib.auth import get_user_model
 from django.db.models import Q
 
-from .permissions import IsSuperAdminRole, IsAdminRole, IsHRRole, IsCandidateRole
+from .employer_deletion import approve_waiting_request, report_admin_status_change, soft_delete_employer
+from .permissions import is_plain_admin, IsSuperAdminRole, IsAdminRole, IsHRRole, IsCandidateRole
 from .serializers import (
     encode_image_to_data_url,
     resolve_user_photo,
@@ -123,9 +124,9 @@ class AdminCreateUserView(generics.CreateAPIView):
         serializer.is_valid(raise_exception=True)
         
         target_role = serializer.validated_data.get('role')
-        if request.user.role == User.Role.ADMIN and target_role == User.Role.ADMIN:
+        if is_plain_admin(request.user) and target_role != User.Role.HR:
             return Response(
-                {"detail": "Admins cannot create another Admin account. Only Super Admins can create Admins."},
+                {"detail": "Admins can only create recruiter (HR) accounts."},
                 status=status.HTTP_403_FORBIDDEN
             )
 
@@ -1064,7 +1065,7 @@ class CandidateListView(generics.ListAPIView):
     API endpoint for Super Admin and Admin to list Candidate accounts.
     """
     serializer_class = CandidateUserSerializer
-    permission_classes = (permissions.IsAuthenticated, IsAdminRole)
+    permission_classes = (permissions.IsAuthenticated, IsSuperAdminRole)
 
     def get_queryset(self):
         queryset = User.objects.filter(
@@ -1146,7 +1147,9 @@ class EmployerListView(generics.ListAPIView):
             role=User.Role.HR
         ).exclude(
             status=User.Status.DELETED
-        ).select_related('hr_profile', 'hr_profile__location', 'created_by').order_by('-created_at', '-id')
+        ).select_related('hr_profile', 'hr_profile__location', 'created_by').prefetch_related(
+            'deletion_requests'
+        ).order_by('-created_at', '-id')
 
         # Role-based visibility filtering:
         # Each Admin user ONLY sees Recruiter accounts created by themselves (per-Admin isolation)
@@ -1234,9 +1237,16 @@ class AdminUpdateEmployerDetailView(APIView):
     """
     permission_classes = (permissions.IsAuthenticated, IsAdminRole)
 
+    def _target(self, request, user_id):
+        """The recruiter, or None. An Admin only reaches the recruiters they created."""
+        queryset = User.objects.filter(role=User.Role.HR)
+        if is_plain_admin(request.user):
+            queryset = queryset.filter(created_by=request.user)
+        return queryset.get(pk=user_id)
+
     def get(self, request, user_id):
         try:
-            target_user = User.objects.get(pk=user_id, role=User.Role.HR)
+            target_user = self._target(request, user_id)
         except User.DoesNotExist:
             return Response({"detail": "Employer account not found."}, status=status.HTTP_404_NOT_FOUND)
 
@@ -1245,11 +1255,24 @@ class AdminUpdateEmployerDetailView(APIView):
 
     def patch(self, request, user_id):
         try:
-            target_user = User.objects.get(pk=user_id, role=User.Role.HR)
+            target_user = self._target(request, user_id)
         except User.DoesNotExist:
+            return Response({"detail": "Employer account not found."}, status=status.HTTP_404_NOT_FOUND)
+        if target_user.status == User.Status.DELETED:
             return Response({"detail": "Employer account not found."}, status=status.HTTP_404_NOT_FOUND)
 
         data = request.data
+        if is_plain_admin(request.user) and 'trust_level' in data:
+            return Response(
+                {"detail": "Only the Super Admin can change an employer's trust level."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if str(data.get('status') or '').upper().strip() == User.Status.DELETED:
+            return Response(
+                {"detail": "An account cannot be deleted by changing its status."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        old_status = target_user.status
         full_name = data.get('full_name') or data.get('fullName') or data.get('name')
         if full_name:
             names = full_name.strip().split(' ', 1)
@@ -1303,6 +1326,9 @@ class AdminUpdateEmployerDetailView(APIView):
 
         profile.save()
 
+        if is_plain_admin(request.user) and target_user.status != old_status:
+            report_admin_status_change(request, target_user, old_status)
+
         serializer = EmployerUserSerializer(target_user)
         return Response({
             "message": "Employer account updated successfully.",
@@ -1313,6 +1339,12 @@ class AdminUpdateEmployerDetailView(APIView):
         return self.patch(request, user_id)
 
     def delete(self, request, user_id):
+        if is_plain_admin(request.user):
+            return Response(
+                {"detail": "You need the Super Admin's permission to delete a recruiter. Send a delete request.",
+                 "code": "DELETE_NEEDS_APPROVAL"},
+                status=status.HTTP_403_FORBIDDEN,
+            )
         try:
             target_user = User.objects.get(pk=user_id, role=User.Role.HR)
         except User.DoesNotExist:
@@ -1321,21 +1353,10 @@ class AdminUpdateEmployerDetailView(APIView):
         if target_user.status == User.Status.DELETED:
             return Response({"detail": "Employer already deleted."}, status=status.HTTP_404_NOT_FOUND)
 
-        target_repr = f"{target_user.email} (HR/Employer)"
-        target_user.status = User.Status.DELETED
-        target_user.is_active = False
-        target_user.save(update_fields=['status', 'is_active'])
-        from .serializers import release_deleted_user_identity
-        release_deleted_user_identity(target_user)
-
-        log_audit_event(
-            actor=request.user,
-            action='USER_DELETED',
-            target_type='User',
-            target_id=str(target_user.id),
-            target_repr=target_repr,
-            description=f"Super Admin deleted employer user {target_user.email}"
-        )
+        with transaction.atomic():
+            # A request still waiting for this recruiter is answered by the deletion itself.
+            approve_waiting_request(target_user, request)
+            soft_delete_employer(target_user, request, f"Super Admin deleted employer user {target_user.email}")
         return Response({"message": "Employer account deleted successfully."}, status=status.HTTP_200_OK)
 
 
@@ -1435,19 +1456,24 @@ class AuditEventListView(generics.ListAPIView):
         user = self.request.user
         queryset = AuditEvent.objects.select_related('actor').order_by('-timestamp', '-id')
 
-        if user.role == User.Role.ADMIN:
-            admin_hr_ids = list(
+        if is_plain_admin(user):
+            hr_ids = list(
                 User.objects.filter(role=User.Role.HR, created_by=user).values_list('id', flat=True)
             )
-            admin_hr_profile_ids = list(
-                HRProfile.objects.filter(user_id__in=admin_hr_ids).values_list('id', flat=True)
-            )
-            target_id_strs = [str(i) for i in (admin_hr_ids + admin_hr_profile_ids)]
+
+            def ids_of(rows):
+                return [str(i) for i in rows.values_list('id', flat=True)]
+
+            # Each target type has its own id numbers, so they are matched separately.
             queryset = queryset.filter(
-                Q(actor=user) |
-                Q(actor_email=user.email) |
-                Q(actor_id__in=admin_hr_ids) |
-                (Q(target_id__in=target_id_strs) & Q(target_type__in=['User', 'HRProfile', 'EMPLOYER', 'Employer']))
+                Q(actor=user)
+                | Q(actor_email=user.email)
+                | Q(actor_id__in=hr_ids)
+                | Q(target_type__in=['User', 'EMPLOYER', 'Employer'], target_id__in=[str(i) for i in hr_ids])
+                | Q(target_type='HRProfile', target_id__in=ids_of(HRProfile.objects.filter(user_id__in=hr_ids)))
+                | Q(target_type='EmployerVerification',
+                    target_id__in=ids_of(EmployerVerification.objects.filter(employer__user_id__in=hr_ids)))
+                | Q(target_type='Job', target_id__in=ids_of(Job.objects.filter(hr__user_id__in=hr_ids)))
             )
 
         start_date = self.request.query_params.get('start_date', '').strip()
@@ -1615,7 +1641,7 @@ class AdminCandidateActionView(APIView):
     Super Admin / Admin endpoint to perform moderation or engagement actions
     on low-quality candidate profiles (e.g. SEND_REMINDER, MARK_REVIEWED).
     """
-    permission_classes = (permissions.IsAuthenticated, IsAdminRole)
+    permission_classes = (permissions.IsAuthenticated, IsSuperAdminRole)
 
     def post(self, request, candidate_id):
         action = request.data.get('action', '').upper().strip()
@@ -1694,7 +1720,7 @@ class AdminGlobalSearchView(APIView):
             Q(username__icontains=q) | Q(phone_number__icontains=q) |
             Q(candidate_profile__full_name__icontains=q)
         ).select_related('candidate_profile')[:5]
-        for u in candidates:
+        for u in ([] if is_plain_admin(request.user) else candidates):
             cp = getattr(u, 'candidate_profile', None)
             name = (cp.full_name if cp and cp.full_name else f"{u.first_name} {u.last_name}".strip()) or u.username
             completion = calculate_candidate_profile_completion(cp, u) if cp else 0
@@ -1722,9 +1748,10 @@ class AdminGlobalSearchView(APIView):
                             "verification_status": hr.verification_status if hr else None},
             })
 
-        for job in Job.objects.filter(
-            Q(title__icontains=q) | Q(hr__company_name__icontains=q)
-        ).select_related('hr')[:5]:
+        job_qs = Job.objects.filter(Q(title__icontains=q) | Q(hr__company_name__icontains=q))
+        if is_plain_admin(request.user):
+            job_qs = job_qs.filter(hr__user__created_by=request.user)
+        for job in job_qs.select_related('hr')[:5]:
             results.append({
                 "id": job.id, "name": job.title, "type": "Job", "status": job.status,
                 "details": {"id": job.id, "title": job.title, "status": job.status,
@@ -1797,7 +1824,7 @@ class EmployerVerificationQueueView(generics.ListAPIView):
     Supports filtering by verification status and search.
     """
     serializer_class = EmployerVerificationQueueSerializer
-    permission_classes = (permissions.IsAuthenticated, IsAdminRole)
+    permission_classes = (permissions.IsAuthenticated, IsSuperAdminRole)
     pagination_class = StandardResultsSetPagination
 
     def get_queryset(self):
@@ -1836,10 +1863,10 @@ class EmployerVerificationQueueView(generics.ListAPIView):
 
 class EmployerVerificationDecisionView(APIView):
     """
-    Endpoint for Admin / Super Admin to approve, reject, or suspend an employer verification.
+    Endpoint for the Super Admin to approve, reject, or suspend an employer verification.
     Enforces authorization & prevents self-approval.
     """
-    permission_classes = (permissions.IsAuthenticated, IsAdminRole)
+    permission_classes = (permissions.IsAuthenticated, IsSuperAdminRole)
 
     def post(self, request, employer_id):
         decision = request.data.get('decision', '').upper().strip()
@@ -2032,7 +2059,7 @@ class JobReviewQueueView(generics.ListAPIView):
     Excludes DRAFT jobs by default.
     """
     serializer_class = JobReviewQueueSerializer
-    permission_classes = (permissions.IsAuthenticated, IsAdminRole)
+    permission_classes = (permissions.IsAuthenticated, IsSuperAdminRole)
     pagination_class = StandardResultsSetPagination
 
     def get_queryset(self):
@@ -2103,10 +2130,10 @@ class JobReviewQueueView(generics.ListAPIView):
 
 class JobReviewDecisionView(APIView):
     """
-    Endpoint for Admin / Super Admin to approve or reject a posted job.
+    Endpoint for the Super Admin to approve or reject a posted job.
     Uses database atomic transactions and locking to prevent race conditions or duplicate reviews.
     """
-    permission_classes = (permissions.IsAuthenticated, IsAdminRole)
+    permission_classes = (permissions.IsAuthenticated, IsSuperAdminRole)
 
     def post(self, request, job_id):
         action = request.data.get('action', '').upper().strip()
@@ -2188,6 +2215,11 @@ class JobReviewDecisionView(APIView):
                 message=f"Your job posting '{job.title}' was {action.lower()} by moderation." + (f" Reason: {reason}" if reason else ""),
                 reference_type='Job',
                 reference_id=job.id
+            )
+            notify_creator_admin(
+                job.hr.user, 'JOB_REVIEW_DECISION', f"Recruiter job {action.lower()}: {job.title}",
+                f"Super Admin {action.lower()} '{job.title}' from {job.hr.company_name or job.hr.user.email}.",
+                'Job', job.id,
             )
 
             log_audit_event(
@@ -2277,7 +2309,7 @@ class EmployerJobSubmitView(APIView):
             notify_super_admins_and_moderators(
                 notification_type='JOB_SUBMISSION',
                 title='New Job Submitted for Review',
-                message=f"Employer '{job.hr.company_name or job.hr.user.email}' submitted job '{job.title}' (ID: #{job.id}) for review.",
+                message=f"Employer '{job.hr.company_name or job.hr.user.email}' submitted job '{job.title}' (ID: #{job.id}) for Super Admin review.",
                 reference_type='Job',
                 reference_id=job.id,
                 hr_user=request.user,
@@ -2642,6 +2674,16 @@ def notify_super_admins_and_moderators(notification_type, title, message, refere
         Notification.objects.bulk_create(notifications)
 
 
+def notify_creator_admin(hr_user, notification_type, title, message, reference_type, reference_id):
+    """Tell the Admin who created this recruiter. Used when the Super Admin is the one acting."""
+    creator = getattr(hr_user, 'created_by', None)
+    if creator and creator.role == User.Role.ADMIN and creator.status == User.Status.ACTIVE:
+        Notification.objects.create(
+            user=creator, notification_type=notification_type, title=title, message=message,
+            reference_type=reference_type, reference_id=reference_id,
+        )
+
+
 def check_and_update_job_expiry():
     """
     Check if any published/active jobs have passed their application_deadline.
@@ -2731,6 +2773,8 @@ def _get_user_notifications_queryset(user):
         | Q(reference_type__iexact='HRProfile', reference_id__in=owned_hr_profile_ids)
         | Q(reference_type__iexact='EmployerVerification', reference_id__in=owned_verification_ids)
         | Q(reference_type__iexact='User', reference_id__in=owned_hr_user_ids)
+        | Q(reference_type__iexact='JobReport',
+            reference_id__in=JobReport.objects.filter(job_id__in=owned_job_ids).values_list('id', flat=True))
         | Q(notification_type__in=['PLATFORM_BROADCAST', 'ADMIN_ACCOUNT_UPDATE'])
     )
 
@@ -2795,7 +2839,7 @@ class NotificationMarkReadView(APIView):
         try:
             notification = Notification.objects.get(pk=pk, user=request.user)
         except Notification.DoesNotExist:
-            if request.user.role in [User.Role.SUPER_ADMIN, User.Role.ADMIN]:
+            if request.user.role == User.Role.SUPER_ADMIN:
                 try:
                     notification = Notification.objects.get(pk=pk)
                 except Notification.DoesNotExist:
@@ -2841,7 +2885,7 @@ class AdminBroadcastNotificationView(APIView):
     """
     Super Admin / Admin endpoint to broadcast announcements to candidates, employers, or all platform users.
     """
-    permission_classes = (permissions.IsAuthenticated, IsAdminRole)
+    permission_classes = (permissions.IsAuthenticated, IsSuperAdminRole)
 
     def post(self, request):
         target_role = request.data.get('target_role', 'ALL').strip().upper()
@@ -2916,7 +2960,7 @@ class NotificationDeleteView(APIView):
         try:
             notification = Notification.objects.get(pk=pk, user=request.user)
         except Notification.DoesNotExist:
-            if request.user.role in [User.Role.SUPER_ADMIN, User.Role.ADMIN]:
+            if request.user.role == User.Role.SUPER_ADMIN:
                 try:
                     notification = Notification.objects.get(pk=pk)
                 except Notification.DoesNotExist:
@@ -3028,7 +3072,7 @@ class JobReportAdminListView(generics.ListAPIView):
     Super Admin & Admin endpoint to list job reports with filtering, searching, and summary card metrics.
     """
     serializer_class = JobReportSerializer
-    permission_classes = (permissions.IsAuthenticated, IsAdminRole)
+    permission_classes = (permissions.IsAuthenticated, IsSuperAdminRole)
     pagination_class = StandardResultsSetPagination
 
     def get_queryset(self):
@@ -3096,7 +3140,7 @@ class JobReportDecisionView(APIView):
     - REJECTED (Dismiss report - requires explanation)
     - Combined action to moderate linked job (CLOSE, REJECT, SUSPEND)
     """
-    permission_classes = (permissions.IsAuthenticated, IsAdminRole)
+    permission_classes = (permissions.IsAuthenticated, IsSuperAdminRole)
 
     def post(self, request, report_id):
         action = request.data.get('action', '').upper().strip()
@@ -4158,23 +4202,42 @@ class CandidateApplicationDetailView(generics.RetrieveAPIView):
 
 class CandidateApplicationWithdrawView(APIView):
     """
-    Withdraw candidate's own application.
+    Withdraw candidate's own application. It cannot be undone: applying to the same job
+    again returns this withdrawn application.
     """
     permission_classes = (permissions.IsAuthenticated, IsCandidateRole)
 
+    # Accepted and rejected applications are already decided.
+    WITHDRAWABLE = ('APPLIED', 'UNDER_REVIEW', 'SHORTLISTED', 'INTERVIEW', 'SELECTED')
+
     def post(self, request, pk):
-        candidate_profile = request.user.candidate_profile
-        try:
-            application = Application.objects.get(pk=pk, candidate=candidate_profile)
-        except Application.DoesNotExist:
+        from .offers import effective_status, today as local_today
+
+        mine = Application.objects.filter(pk=pk, candidate=request.user.candidate_profile)
+        job_id = mine.values_list('job_id', flat=True).first()
+        if job_id is None:
             return Response({"detail": "Application not found or access denied."}, status=status.HTTP_404_NOT_FOUND)
 
-        if application.status == Application.Status.WITHDRAWN:
-            return Response({"detail": "Application is already withdrawn."}, status=status.HTTP_400_BAD_REQUEST)
-
         with transaction.atomic():
+            # Same lock order as sending an offer, so an offer cannot arrive halfway through.
+            Job.objects.select_for_update().filter(pk=job_id).first()
+            application = mine.select_for_update().get()
+
+            if application.status == Application.Status.WITHDRAWN:
+                return Response({"detail": "Application is already withdrawn."}, status=status.HTTP_400_BAD_REQUEST)
+            if application.status not in self.WITHDRAWABLE:
+                return Response(
+                    {"detail": f"An application that is {application.get_status_display()} cannot be withdrawn."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if any(effective_status(o) == 'PENDING' for o in application.offers.all()):
+                return Response(
+                    {"detail": "You have a job offer waiting. Use Decline on the offer instead."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
             application.status = Application.Status.WITHDRAWN
-            application.save()
+            application.save(update_fields=['status', 'updated_at'])
 
             ApplicationStatusHistory.objects.create(
                 application=application,
@@ -4182,6 +4245,33 @@ class CandidateApplicationWithdrawView(APIView):
                 changed_by=request.user,
                 notes='Application withdrawn by candidate'
             )
+
+            cancelled = application.interviews.filter(
+                status__in=[Interview.Status.SCHEDULED, Interview.Status.RESCHEDULED],
+                scheduled_date__gte=local_today(),
+            ).update(status=Interview.Status.CANCELLED, updated_at=timezone.now())
+            application.interview_slots.filter(status='OPEN').update(status='CANCELLED')
+
+            job = application.job
+            if job.hr:
+                name = request.user.get_full_name() or request.user.username
+                Notification.objects.create(
+                    user=job.hr.user,
+                    notification_type='APPLICATION_WITHDRAWN',
+                    title=f"Application withdrawn: {job.title}",
+                    message=f"{name} withdrew their application."
+                            + (" The upcoming interview was cancelled." if cancelled else ""),
+                    reference_type='Application',
+                    reference_id=application.id,
+                )
+                notify_super_admins_and_moderators(
+                    notification_type='APPLICATION_WITHDRAWN',
+                    title=f"Application withdrawn: {job.title}",
+                    message=f"{name} withdrew their application to '{job.title}' at {job.hr.company_name or job.hr.user.email}.",
+                    reference_type='Application',
+                    reference_id=application.id,
+                    hr_user=job.hr.user,
+                )
 
         return Response({
             "message": "Application withdrawn successfully.",
@@ -4246,8 +4336,22 @@ class CandidateInterviewRescheduleView(APIView):
             return next((str(request.data.get(k)).strip() for k in keys if str(request.data.get(k) or '').strip()), '')
 
         reason = sent('reason', 'notes')[:500] or 'Candidate requested reschedule'
-        preferred = ' '.join(filter(None, (sent('preferredDate', 'preferred_date'), sent('preferredTime', 'preferred_time'))))[:60]
-        wanted = f"{reason} (preferred: {preferred})" if preferred else reason
+        day, clock = sent('preferredDate', 'preferred_date'), sent('preferredTime', 'preferred_time')
+        if not day or not clock:
+            return Response({"detail": "Choose a preferred date and time."}, status=status.HTTP_400_BAD_REQUEST)
+        from datetime import datetime
+        asked = None
+        for fmt in ('%Y-%m-%d %I:%M %p', '%Y-%m-%d %H:%M'):
+            try:
+                asked = datetime.strptime(f"{day} {clock}", fmt)
+                break
+            except ValueError:
+                pass
+        if asked is None:
+            return Response({"detail": "Choose a valid preferred date and time."}, status=status.HTTP_400_BAD_REQUEST)
+        if asked <= datetime.now(ZoneInfo('Asia/Kolkata')).replace(tzinfo=None):
+            return Response({"detail": "Choose a date and time that has not passed."}, status=status.HTTP_400_BAD_REQUEST)
+        wanted = f"{reason} (preferred: {day} {clock})"
 
         with transaction.atomic():
             interview.status = Interview.Status.RESCHEDULED
@@ -4269,6 +4373,14 @@ class CandidateInterviewRescheduleView(APIView):
                     message=f"{candidate_profile.full_name or 'The candidate'} asked to reschedule the interview on {interview.scheduled_date}. {wanted}",
                     reference_type='Interview',
                     reference_id=interview.id,
+                )
+                notify_super_admins_and_moderators(
+                    notification_type='INTERVIEW_RESCHEDULE_REQUEST',
+                    title=f"Reschedule requested: {job.title}",
+                    message=f"A candidate asked {job.hr.company_name or job.hr.user.email} to reschedule an interview for '{job.title}'.",
+                    reference_type='Interview',
+                    reference_id=interview.id,
+                    hr_user=job.hr.user,
                 )
 
         return Response({
@@ -4413,7 +4525,7 @@ class RecruiterApplicationListView(APIView):
     List applications received for jobs posted by the authenticated Recruiter/HR or Admin.
     Includes full candidate profile, skills, experience, and uploaded resume details.
     """
-    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsAdminRole)
+    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsSuperAdminRole)
 
     def get(self, request):
         user = request.user
@@ -4643,7 +4755,7 @@ class RecruiterApplicationStatusUpdateView(APIView):
     Update application status (VIEWED, SHORTLISTED, INTERVIEW, SELECTED, REJECTED)
     by Recruiter/HR. Records history and creates Candidate notification.
     """
-    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsAdminRole)
+    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsSuperAdminRole)
 
     def patch(self, request, pk):
         try:
@@ -4689,13 +4801,16 @@ class RecruiterApplicationScheduleInterviewView(APIView):
     Creates an Interview object, updates application status to INTERVIEW,
     and notifies candidate.
     """
-    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsAdminRole)
+    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsSuperAdminRole)
 
     def post(self, request, pk):
         try:
             app = _recruiter_applications(request.user).get(pk=pk)
         except Application.DoesNotExist:
             return Response({"detail": "Application not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        if app.status == Application.Status.WITHDRAWN:
+            return Response({"detail": "The candidate withdrew this application."}, status=status.HTTP_400_BAD_REQUEST)
 
         interview_type = request.data.get('interview_type', 'ONLINE')
         scheduled_date = request.data.get('scheduled_date')
@@ -4935,7 +5050,8 @@ def _tell_candidate_about_interview(interview):
 
 def _sync_application_on_interview_change(interview):
     app = interview.application
-    if not app:
+    # A withdrawal is the candidate's decision; an interview change must not undo it.
+    if not app or app.status == Application.Status.WITHDRAWN:
         return
     if interview.status == Interview.Status.CANCELLED:
         has_other_active = Interview.objects.filter(
@@ -4983,6 +5099,11 @@ class RecruiterInterviewDetailUpdateView(APIView):
         scheduled_date = request.data.get('scheduled_date')
         scheduled_time = request.data.get('scheduled_time')
         before = _interview_slot(interview)
+
+        if interview.application and interview.application.status == Application.Status.WITHDRAWN:
+            wanted = str(new_status or interview.status).upper().strip()
+            if wanted in ('SCHEDULED', 'RESCHEDULED') and (new_status or scheduled_date or scheduled_time):
+                return Response({"detail": "The candidate withdrew this application."}, status=status.HTTP_400_BAD_REQUEST)
 
         with transaction.atomic():
             if new_status:
@@ -5076,6 +5197,14 @@ class RecruiterInterviewBulkActionView(APIView):
         if not interviews:
             return Response({"detail": "No matching interviews found."}, status=status.HTTP_404_NOT_FOUND)
 
+        if action == 'RESCHEDULE':
+            interviews = [
+                inv for inv in interviews
+                if not (inv.application and inv.application.status == Application.Status.WITHDRAWN)
+            ]
+            if not interviews:
+                return Response({"detail": "The candidate withdrew this application."}, status=status.HTTP_400_BAD_REQUEST)
+
         with transaction.atomic():
             for inv in interviews:
                 before = _interview_slot(inv)
@@ -5119,7 +5248,7 @@ class RecruiterApplicationSendMessageView(APIView):
     """
     Send an application-linked message to candidate (PRD Section 25).
     """
-    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsAdminRole)
+    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsSuperAdminRole)
 
     def post(self, request, pk):
         try:
@@ -5482,7 +5611,7 @@ class AdminAnalyticsView(APIView):
       - Employer Trust & Verification Health
       - Time-series Trend Data (Live timestamp-based aggregation)
     """
-    permission_classes = (permissions.IsAuthenticated, IsAdminRole)
+    permission_classes = (permissions.IsAuthenticated, IsSuperAdminRole)
 
     def get(self, request, *args, **kwargs):
         # Trigger deadline expiry check
@@ -6099,7 +6228,7 @@ class RecruiterDashboardView(APIView):
             apps_qs = Application.objects.filter(job__hr=hr_profile)
             interviews_qs = Interview.objects.filter(job__hr=hr_profile).exclude(status=Interview.Status.CANCELLED)
             company_name = hr_profile.company_name or "My Company"
-        elif user.is_superuser or user.role == 'ADMIN':
+        elif user.is_superuser:
             jobs_qs = Job.objects.all()
             apps_qs = Application.objects.all()
             interviews_qs = Interview.objects.all()
@@ -6387,8 +6516,7 @@ class AdminDashboardView(APIView):
         suspended_recruiters = recruiter_qs.filter(status=User.Status.SUSPENDED).count()
         pending_activations = recruiter_qs.filter(
             Q(status=User.Status.INACTIVE) |
-            Q(hr_profile__verification_status='PENDING') |
-            Q(hr_profile__verification_status='UNSUBMITTED')
+            Q(hr_profile__verification_status='PENDING')
         ).count()
 
         # Month-over-month trend calculation

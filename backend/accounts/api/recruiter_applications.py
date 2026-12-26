@@ -11,7 +11,7 @@ from rest_framework.views import APIView
 from ..models import Application, ApplicationNote
 from ..services.applications_export import build_applications_workbook
 from .email_utils import send_application_lifecycle_email
-from .permissions import IsAdminRole, IsHRRole
+from .permissions import IsSuperAdminRole, IsHRRole
 from .views import _change_application_status, _recruiter_applications, application_note_data
 
 MAX_NOTE_LENGTH = 2000
@@ -37,7 +37,7 @@ def _ids(values):
 
 class RecruiterApplicationNoteView(APIView):
     """Save a private note. The candidate is not told and cannot read it."""
-    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsAdminRole)
+    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsSuperAdminRole)
 
     def post(self, request, pk):
         try:
@@ -77,7 +77,7 @@ def _send_status_emails(apps, new_status, request):
 
 class RecruiterApplicationBulkStatusView(APIView):
     """Shortlist or reject several applicants at once."""
-    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsAdminRole)
+    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsSuperAdminRole)
 
     def post(self, request):
         new_status = request.data.get('status')
@@ -122,7 +122,7 @@ class RecruiterApplicationExportView(APIView):
     Download applicants as Excel. Optional filters: status, job_id, and ids
     (comma separated) for just the ticked ones.
     """
-    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsAdminRole)
+    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsSuperAdminRole)
 
     def get(self, request):
         queryset = _recruiter_applications(request.user)

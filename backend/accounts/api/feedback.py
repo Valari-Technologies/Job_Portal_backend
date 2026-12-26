@@ -4,7 +4,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from ..models import InterviewFeedback
-from .permissions import IsAdminRole, IsHRRole
+from .permissions import IsSuperAdminRole, IsHRRole
 from .engagement import _bad
 from .views import _recruiter_applications
 
@@ -54,7 +54,7 @@ def _payload(app):
 
 
 class RecruiterFeedbackView(APIView):
-    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsAdminRole)
+    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsSuperAdminRole)
 
     def _app(self, request, pk):
         return _recruiter_applications(request.user).filter(pk=pk).first()
@@ -98,7 +98,7 @@ class RecruiterFeedbackView(APIView):
 
 
 class RecruiterFeedbackDeleteView(APIView):
-    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsAdminRole)
+    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsSuperAdminRole)
 
     def delete(self, request, pk):
         entry = InterviewFeedback.objects.filter(

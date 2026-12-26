@@ -781,7 +781,7 @@ class HRProfile(models.Model):
         max_length=50,
         blank=True,
         null=True,
-        default='UNSUBMITTED'
+        default='PENDING'
     )
     trust_level = models.CharField(
         max_length=50,
@@ -1130,7 +1130,6 @@ class ApplicationActivity(models.Model):
 
 class EmployerVerification(models.Model):
     class VerificationStatus(models.TextChoices):
-        UNSUBMITTED = "UNSUBMITTED", "Unsubmitted"
         PENDING = "PENDING", "Pending"
         APPROVED = "APPROVED", "Approved"
         REJECTED = "REJECTED", "Rejected"
@@ -1140,7 +1139,7 @@ class EmployerVerification(models.Model):
     verification_status = models.CharField(
         max_length=50,
         choices=VerificationStatus.choices,
-        default=VerificationStatus.UNSUBMITTED
+        default=VerificationStatus.PENDING
     )
     submitted_at = models.DateTimeField(auto_now_add=True)
     reviewed_at = models.DateTimeField(blank=True, null=True)
@@ -1277,6 +1276,38 @@ class ApplicationMessage(models.Model):
 
     def __str__(self):
         return f"Message by {self.sender.username} on app #{self.application_id}"
+
+
+class EmployerDeletionRequest(models.Model):
+    """An Admin asking the Super Admin to delete a recruiter that Admin created."""
+
+    class Status(models.TextChoices):
+        PENDING = "PENDING", "Pending"
+        APPROVED = "APPROVED", "Approved"
+        REJECTED = "REJECTED", "Rejected"
+        CANCELLED = "CANCELLED", "Cancelled"
+
+    employer = models.ForeignKey(User, on_delete=models.CASCADE, related_name="deletion_requests")
+    requested_by = models.ForeignKey(User, on_delete=models.CASCADE, related_name="deletion_requests_made")
+    reason = models.TextField()
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING)
+    decided_by = models.ForeignKey(User, on_delete=models.SET_NULL, blank=True, null=True, related_name="+")
+    decision_note = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    decided_at = models.DateTimeField(blank=True, null=True)
+
+    class Meta:
+        ordering = ("-created_at", "-id")
+        constraints = [
+            models.UniqueConstraint(
+                fields=["employer"],
+                condition=models.Q(status="PENDING"),
+                name="one_pending_deletion_request_per_employer",
+            )
+        ]
+
+    def __str__(self):
+        return f"Delete request #{self.pk} - {self.status}"
 
 
 class Notification(models.Model):

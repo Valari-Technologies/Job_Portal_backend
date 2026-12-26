@@ -1,6 +1,11 @@
 from rest_framework.permissions import BasePermission
 
 
+def is_plain_admin(user):
+    """An Admin who is not also a Super Admin: limited to the recruiters they created."""
+    return bool(user and user.is_authenticated and user.role == 'ADMIN' and not user.is_superuser)
+
+
 class IsSuperAdminRole(BasePermission):
     """
     Allows access only to users with SUPER_ADMIN role or is_superuser.

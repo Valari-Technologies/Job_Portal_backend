@@ -20,9 +20,9 @@ from .email_utils import (
     _render_black_bold_html, _resolve_frontend_origin,
     send_application_lifecycle_email, send_platform_email,
 )
-from .permissions import IsAdminRole, IsCandidateRole, IsHRRole
+from .permissions import IsSuperAdminRole, IsCandidateRole, IsHRRole
 from .engagement import _bad, _company, _person, _with_people
-from .views import _change_application_status, _recruiter_applications
+from .views import _change_application_status, _recruiter_applications, notify_super_admins_and_moderators
 
 IST = ZoneInfo('Asia/Kolkata')
 # An offer can follow the stages where a hiring decision is made.
@@ -229,7 +229,7 @@ def _email_recruiter(app, subject, heading, line, rows, request):
 
 class RecruiterOfferView(APIView):
     """GET the offers of an application, POST to send one, DELETE to withdraw the waiting one."""
-    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsAdminRole)
+    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsSuperAdminRole)
 
     def _app(self, request, pk):
         return _with_people(_recruiter_applications(request.user).filter(pk=pk)).prefetch_related('offers').first()
@@ -326,7 +326,7 @@ class CandidateOfferRespondView(APIView):
             current = effective_status(offer)
             if current == Offer.Status.EXPIRED:
                 return _bad("This offer has expired. Ask the recruiter to send a new one.")
-            if current != Offer.Status.PENDING:
+            if current != Offer.Status.PENDING or app.status == 'WITHDRAWN':
                 return _bad("This offer is no longer open.")
 
             name, company = _person(request.user), _company(app)
@@ -375,6 +375,11 @@ class CandidateOfferRespondView(APIView):
                 user=job.hr.user, notification_type=kind, title=title,
                 message=text + (f" Reason: {reason}." if reason and action == 'decline' else '') + extra_line,
                 reference_type='Application', reference_id=app.id,
+            )
+            notify_super_admins_and_moderators(
+                notification_type=kind, title=title,
+                message=f"{text} ({job.hr.company_name or job.hr.user.email})",
+                reference_type='Application', reference_id=app.id, hr_user=job.hr.user,
             )
             if filled:
                 Notification.objects.create(

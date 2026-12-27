@@ -645,6 +645,8 @@ class AdminCreateUserSerializer(serializers.ModelSerializer):
     account_email = serializers.CharField(write_only=True, required=False, allow_blank=True)
     company_name = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     designation = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    industry = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    company_type = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     company_email = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     company_phone = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     company_website = serializers.CharField(required=False, allow_blank=True, allow_null=True)
@@ -708,6 +710,8 @@ class AdminCreateUserSerializer(serializers.ModelSerializer):
             'preferred_work_mode',
             'preferred_work_mode_id',
             'designation',
+            'industry',
+            'company_type',
         )
 
     def to_internal_value(self, data):
@@ -783,6 +787,8 @@ class AdminCreateUserSerializer(serializers.ModelSerializer):
         if send_invite or not validated_data.get('password'):
             validated_data['password'] = None
         company_name = validated_data.pop('company_name', None)
+        industry = validated_data.pop('industry', None)
+        company_type = validated_data.pop('company_type', None)
         company_email = validated_data.pop('company_email', None)
         company_phone = validated_data.pop('company_phone', None)
         company_website = validated_data.pop('company_website', None) or validated_data.pop('website', None)
@@ -933,6 +939,10 @@ class AdminCreateUserSerializer(serializers.ModelSerializer):
                         profile.company_logo = logo_val
                 if linkedin_url:
                     extra['linkedin_url'] = linkedin_url.strip()
+                if industry and industry.strip():
+                    extra['industry'] = industry.strip()
+                if company_type and company_type.strip():
+                    extra['company_type'] = company_type.strip()
                 if extra:
                     profile.extra_data = extra
                 if location_id:
@@ -1866,6 +1876,8 @@ class EmployerUserSerializer(serializers.ModelSerializer):
     company_logo = serializers.SerializerMethodField()
     profile_photo = serializers.SerializerMethodField()
     designation = serializers.CharField(source='hr_profile.designation', read_only=True)
+    industry = serializers.SerializerMethodField()
+    company_type = serializers.SerializerMethodField()
     verification_status = serializers.CharField(source='hr_profile.verification_status', read_only=True)
     trust_level = serializers.CharField(source='hr_profile.trust_level', read_only=True)
     location = LocationSerializer(source='hr_profile.location', read_only=True)
@@ -1903,6 +1915,8 @@ class EmployerUserSerializer(serializers.ModelSerializer):
             'company_logo',
             'profile_photo',
             'designation',
+            'industry',
+            'company_type',
             'verification_status',
             'trust_level',
             'location',
@@ -1918,6 +1932,18 @@ class EmployerUserSerializer(serializers.ModelSerializer):
         if hr and isinstance(getattr(hr, 'extra_data', None), dict):
             return hr.extra_data.get('linkedin_url') or ''
         return ''
+
+    def _extra_text(self, obj, key):
+        hr = getattr(obj, 'hr_profile', None)
+        if hr and isinstance(getattr(hr, 'extra_data', None), dict):
+            return hr.extra_data.get(key) or ''
+        return ''
+
+    def get_industry(self, obj):
+        return self._extra_text(obj, 'industry')
+
+    def get_company_type(self, obj):
+        return self._extra_text(obj, 'company_type')
 
     def get_profile_photo(self, obj):
         return resolve_user_photo(obj, self.context.get('request'))
@@ -2461,6 +2487,8 @@ class CandidateJobSerializer(serializers.ModelSerializer):
     is_applied = serializers.SerializerMethodField()
     is_expired = serializers.SerializerMethodField()
     match = serializers.SerializerMethodField()
+    openings = serializers.SerializerMethodField()
+    benefits = serializers.SerializerMethodField()
 
     class Meta:
         model = Job
@@ -2468,6 +2496,10 @@ class CandidateJobSerializer(serializers.ModelSerializer):
             'id',
             'title',
             'status',
+            'employment_type',
+            'openings',
+            'benefits',
+            'hide_salary',
             'company_name',
             'company_logo',
             'company_initials',
@@ -2500,6 +2532,29 @@ class CandidateJobSerializer(serializers.ModelSerializer):
             'published_at',
             'created_at',
         )
+
+    def get_openings(self, obj):
+        from .offers import job_openings
+        return job_openings(obj)
+
+    def get_benefits(self, obj):
+        """The perks the employer ticked. They are kept as bullet lines in the requirements text."""
+        text = obj.requirements or ''
+        if not text.startswith('Benefits & Perks:'):
+            return []
+        lines = []
+        for line in text.split('\n\n')[0].splitlines()[1:]:
+            if line.startswith('•') and line.lstrip('• ').strip():
+                lines.append(line.lstrip('• ').strip())
+        return lines
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if instance.hide_salary:
+            data['salary_min'] = None
+            data['salary_max'] = None
+            data['salary_period'] = None
+        return data
 
     def get_match(self, obj):
         """How the viewer's resume fits this job. Only when the view asks for it (with_match)."""

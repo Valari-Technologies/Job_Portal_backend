@@ -173,9 +173,19 @@ MEDIA_ROOT = BASE_DIR / 'media'
 
 AUTH_USER_MODEL = 'accounts.User'
 
+# One backend only: with a second one, every wrong password was hashed twice,
+# and hashing is slow on the small free server.
 AUTHENTICATION_BACKENDS = [
     'accounts.backends.EmailBackend',
-    'django.contrib.auth.backends.ModelBackend',
+]
+
+# 600,000 rounds is the OWASP minimum for PBKDF2-SHA256. Django's default (1.5M)
+# made every sign-in take about 10 seconds on the free server. Older hashes are
+# upgraded to this setting automatically the next time that user signs in.
+PASSWORD_HASHERS = [
+    'accounts.hashers.FasterPBKDF2PasswordHasher',
+    'django.contrib.auth.hashers.PBKDF2PasswordHasher',
+    'django.contrib.auth.hashers.PBKDF2SHA1PasswordHasher',
 ]
 
 REST_FRAMEWORK = {

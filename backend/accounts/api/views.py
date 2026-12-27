@@ -1309,7 +1309,16 @@ class AdminUpdateEmployerDetailView(APIView):
             profile.company_description = data['company_description']
         if 'designation' in data:
             profile.designation = data['designation']
-        
+        for key in ('industry', 'company_type'):
+            if key in data:
+                extra = dict(profile.extra_data or {})
+                value = str(data.get(key) or '').strip()
+                if value:
+                    extra[key] = value
+                else:
+                    extra.pop(key, None)
+                profile.extra_data = extra
+
         if 'trust_level' in data:
             tl = str(data['trust_level']).upper().strip()
             if tl in ['NEW', 'BASIC', 'TRUSTED', 'HIGH']:
@@ -5548,6 +5557,7 @@ class RecruiterJobListView(APIView):
             salary_period=data.get('salary_period') or data.get('salaryType') or 'PER_MONTH',
             application_type=app_type_val,
             application_deadline=deadline_val,
+            hide_salary=bool(data.get('hideSalary')),
             education_requirement=edu_req,
             responsibilities=responsibilities_text,
             requirements=requirements_text,

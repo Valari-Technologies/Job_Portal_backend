@@ -359,7 +359,7 @@ def matches_filters(job, search):
 def salary_text(job):
     """What the employer entered, never a made-up figure."""
     low, high = job.salary_min, job.salary_max
-    if not (low or high):
+    if job.hide_salary or not (low or high):
         return 'Salary not disclosed'
     amount = ' - '.join(f'₹{int(v):,}' for v in (low, high) if v)
     if low and not high:

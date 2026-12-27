@@ -90,7 +90,7 @@ def _form_data(job):
         "maxSalary": number(job.salary_max),
         "salaryType": 'PER_YEAR' if 'year' in period else 'PER_HOUR' if 'hour' in period else 'PER_MONTH',
         "currency": 'INR',
-        "hideSalary": False,
+        "hideSalary": bool(job.hide_salary),
         "description": job.description,
         "responsibilities": _bullets(job.responsibilities) or [''],
         "skills": [js.skill.name for js in job.job_skills.select_related('skill')],
@@ -152,6 +152,8 @@ def _apply_form(job, data):
     job.salary_period = {'PER_YEAR': 'year', 'PER_HOUR': 'hour'}.get(text('salaryType'), 'month')
     job.application_type = 'SIMPLE_LOCAL' if 'SIMPLE' in text('applicationType').upper() else 'PROFILE_RESUME'
     job.application_deadline = deadline
+    if 'hideSalary' in data:
+        job.hide_salary = bool(data.get('hideSalary'))
     job.education_requirement = f"{text('education')} - {text('degree')}".strip(' -') or None
     job.responsibilities = "\n".join(
         f"• {item}" for item in data.get('responsibilities') or [] if str(item).strip()

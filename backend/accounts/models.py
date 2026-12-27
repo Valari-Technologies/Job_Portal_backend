@@ -912,6 +912,8 @@ class Job(models.Model):
         blank=True,
         null=True
     )
+    # The employer ticked "Hide salary from candidates".
+    hide_salary = models.BooleanField(default=False)
     # Set once matching candidates have been told about this job.
     alerts_sent_at = models.DateTimeField(blank=True, null=True)
     published_at = models.DateTimeField(

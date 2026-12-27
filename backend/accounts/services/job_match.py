@@ -7,6 +7,7 @@ The score is the one a recruiter sees for the same resume and job
 from django.db.models import Count, Exists, IntegerField, OuterRef, Q, Case, When, Value
 from django.utils import timezone
 
+from .plan_perks import plan_rank, plan_rank_expression
 from .resume_score import default_resume, resume_fit
 
 SIMILAR_LIMIT = 6
@@ -74,7 +75,8 @@ def similar_jobs(job, applied_job_ids=()):
     jobs = jobs.annotate(shared=shared_skills, same_category=same_category, same_place=same_place)
     jobs = jobs.filter(Q(shared__gt=0) | Q(same_category=1))
     ranked = sorted(
-        jobs, key=lambda j: (-(j.shared * 3 + j.same_category * 2 + int(bool(j.same_place))),
+        jobs, key=lambda j: (-plan_rank(j.plan_id),
+                             -(j.shared * 3 + j.same_category * 2 + int(bool(j.same_place))),
                              -(j.published_at or j.created_at).timestamp()),
     )
     return ranked[:SIMILAR_LIMIT]
@@ -82,4 +84,6 @@ def similar_jobs(job, applied_job_ids=()):
 
 def company_jobs(job):
     """The other open jobs of the same employer."""
-    return list(open_jobs().filter(hr_id=job.hr_id).exclude(pk=job.pk).order_by('-published_at', '-created_at')[:COMPANY_LIMIT])
+    return list(open_jobs().filter(hr_id=job.hr_id).exclude(pk=job.pk)
+                .annotate(plan_rank=plan_rank_expression())
+                .order_by('-plan_rank', '-published_at', '-created_at')[:COMPANY_LIMIT])

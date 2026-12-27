@@ -135,7 +135,6 @@ def resolve_user_photo(user, request=None):
 
 
 from ..services import two_factor
-from ..services.plan_perks import is_featured
 
 class UserSerializer(serializers.ModelSerializer):
     class Meta:
@@ -602,7 +601,10 @@ class CandidateRegisterSerializer(serializers.ModelSerializer):
 
 
 def release_deleted_user_identity(user):
-    """Archive email, username, and phone_number of a DELETED user so those identifiers can be reused."""
+    """
+    Archive email, username, phone_number and the Google sign-in link of a DELETED user, so those
+    can be used by a new account. A deleted account must never be found again by "Continue with Google".
+    """
     if not user or user.status != User.Status.DELETED:
         return
     import time
@@ -618,6 +620,10 @@ def release_deleted_user_identity(user):
     if user.phone_number:
         user.phone_number = None
         update_fields.append('phone_number')
+    if user.provider or user.provider_user_id:
+        user.provider = None
+        user.provider_user_id = None
+        update_fields += ['provider', 'provider_user_id']
     if update_fields:
         user.save(update_fields=update_fields)
 
@@ -1230,6 +1236,8 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
 
 class GoogleLoginSerializer(serializers.Serializer):
     token = serializers.CharField(write_only=True)
+    # The tab the person signed in from. Without it (an old page) a new Google user becomes a candidate.
+    expected_role = serializers.CharField(write_only=True, required=False, allow_blank=True)
 
     def validate(self, attrs):
         token = attrs.get('token')
@@ -1257,15 +1265,34 @@ class GoogleLoginSerializer(serializers.Serializer):
         if google_client_id and aud != google_client_id:
             raise serializers.ValidationError({"token": "Google client ID mismatch."})
 
-        user = User.objects.filter(provider='GOOGLE', provider_user_id=google_id).first()
+        expected = (attrs.get('expected_role') or '').strip().upper()
+        # One Google ID can belong to one account only. A deleted account may still hold it, which would
+        # block linking it to the account that replaced it, so let the deleted one go first.
+        User.objects.filter(
+            status=User.Status.DELETED, provider='GOOGLE', provider_user_id=google_id,
+        ).update(provider=None, provider_user_id=None)
+        # A deleted account is never the answer, even if it still carries this Google ID.
+        live = User.objects.exclude(status=User.Status.DELETED)
+        user = live.filter(provider='GOOGLE', provider_user_id=google_id).first()
         if not user:
-            user = User.objects.filter(email__iexact=email).first()
+            user = live.filter(email__iexact=email).first()
             if user:
                 if not user.provider:
                     user.provider = 'GOOGLE'
                     user.provider_user_id = google_id
                     user.save(update_fields=['provider', 'provider_user_id', 'updated_at'])
             else:
+                # HR, Admin and Super Admin accounts are only made by an Admin. Google may create candidates only.
+                if expected in ('HR', 'RECRUITER'):
+                    raise serializers.ValidationError({
+                        "detail": "No HR / Recruiter account uses this Google email. "
+                                  "Please sign in with the email and password your admin gave you."
+                    })
+                if expected in ('ADMIN', 'SUPER_ADMIN', 'ADMIN_PORTAL'):
+                    raise serializers.ValidationError({"detail": "No admin account uses this Google email."})
+                # An earlier deleted account may still hold this email; free it for the new one.
+                for old in User.objects.filter(email__iexact=email, status=User.Status.DELETED):
+                    release_deleted_user_identity(old)
                 base_username = email.split('@')[0]
                 username = base_username
                 counter = 1
@@ -1283,6 +1310,18 @@ class GoogleLoginSerializer(serializers.Serializer):
 
         if not user.is_active or user.status != User.Status.ACTIVE:
             raise serializers.ValidationError({"detail": "User account is inactive or suspended."})
+
+        # Same tab rules as email and password, checked before any sign-in is given.
+        if expected == 'CANDIDATE' and user.role != User.Role.CANDIDATE:
+            raise serializers.ValidationError({"detail": (
+                "This account is registered as an HR / Recruiter. Please switch to the 'HR / Recruiter' tab to login."
+                if user.role == User.Role.HR else "Access denied. Candidate login only.")})
+        if expected in ('HR', 'RECRUITER') and user.role != User.Role.HR:
+            raise serializers.ValidationError({"detail": (
+                "This account is registered as a Candidate. Please switch to the 'Candidate' tab to login."
+                if user.role == User.Role.CANDIDATE else "Access denied. HR / Recruiter login only.")})
+        if expected in ('ADMIN', 'SUPER_ADMIN', 'ADMIN_PORTAL') and user.role not in (User.Role.ADMIN, User.Role.SUPER_ADMIN):
+            raise serializers.ValidationError({"detail": "Access denied. Candidate and HR users must log in at /login."})
 
         if two_factor.is_enabled(user):
             raise serializers.ValidationError({
@@ -2421,7 +2460,6 @@ class CandidateJobSerializer(serializers.ModelSerializer):
     is_saved = serializers.SerializerMethodField()
     is_applied = serializers.SerializerMethodField()
     is_expired = serializers.SerializerMethodField()
-    is_featured = serializers.SerializerMethodField()
     match = serializers.SerializerMethodField()
 
     class Meta:
@@ -2458,7 +2496,6 @@ class CandidateJobSerializer(serializers.ModelSerializer):
             'is_saved',
             'is_applied',
             'is_expired',
-            'is_featured',
             'match',
             'published_at',
             'created_at',
@@ -2471,9 +2508,6 @@ class CandidateJobSerializer(serializers.ModelSerializer):
         request = self.context.get('request')
         from ..services.job_match import match_for
         return match_for(obj, getattr(request, 'user', None), self.context.setdefault('match_state', {}))
-
-    def get_is_featured(self, obj):
-        return is_featured(obj.plan_id)
 
     def get_company_name(self, obj):
         return obj.hr.company_name if (obj.hr and obj.hr.company_name) else 'Employer'

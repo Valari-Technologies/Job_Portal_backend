@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 from django.utils import timezone
 from datetime import timedelta
 from django.db import models
-from ..services.plan_perks import PERKS, is_featured
+from ..services.plan_perks import is_featured, plan_rank, plan_rank_expression
 from rest_framework.pagination import PageNumberPagination
 from django.db import transaction
 from ..models import (
@@ -599,6 +599,9 @@ class AccountDeleteView(APIView):
         user.status = User.Status.DELETED
         user.is_active = False
         user.save()
+        # Free the email, phone and Google link, as every other way of deleting an account does.
+        from .serializers import release_deleted_user_identity
+        release_deleted_user_identity(user)
 
         return Response({
             "success": True,
@@ -3788,10 +3791,7 @@ class CandidateJobListView(generics.ListAPIView):
         ).prefetch_related(
             'job_locations', 'job_locations__location', 'job_skills', 'job_skills__skill'
         ).annotate(
-            plan_rank=models.Case(
-                *[models.When(plan_id=plan_id, then=perks['search_rank']) for plan_id, perks in PERKS.items()],
-                default=0, output_field=models.IntegerField(),
-            )
+            plan_rank=plan_rank_expression()
         ).order_by('-plan_rank', '-published_at', '-created_at')
 
         # Check if requested tab is for-you and user has recommendations
@@ -3804,11 +3804,11 @@ class CandidateJobListView(generics.ListAPIView):
                 Q(job__application_deadline__isnull=True) | Q(job__application_deadline__gte=today)
             ).order_by('-score').values_list('job_id', flat=True))
             if rec_job_ids:
-                # Ordering by recommendation priority
+                # Premium jobs first, then Professional, then Basic; recommendations order the jobs inside each plan.
                 ordering_cases = [models.When(id=j_id, then=pos) for pos, j_id in enumerate(rec_job_ids)]
                 queryset = queryset.annotate(
                     rec_order=models.Case(*ordering_cases, default=999, output_field=models.IntegerField())
-                ).order_by('rec_order', '-plan_rank', '-published_at')
+                ).order_by('-plan_rank', 'rec_order', '-published_at')
 
         # Filter search query
         search_query = self.request.query_params.get('search', '').strip()
@@ -4434,15 +4434,16 @@ class CandidateDashboardView(APIView):
             id__in=applied_job_ids
         ).select_related('hr', 'category', 'work_mode').prefetch_related(
             'job_locations', 'job_locations__location', 'job_skills', 'job_skills__skill'
-        ).order_by('-published_at')[:40]
+        ).annotate(plan_rank=plan_rank_expression()).order_by('-plan_rank', '-published_at')[:40]
 
-        # The newest open jobs, the best fits for this candidate's resume first. A job
-        # that cannot be scored (no resume, or no skills listed) keeps its place by date.
+        # Premium jobs first, then Professional, then Basic. Inside each plan the best fits for this
+        # candidate's resume come first; a job that cannot be scored (no resume, or no skills listed)
+        # keeps its place by date.
         from ..services.job_match import match_for
         match_context = {'request': request, 'with_match': True, 'match_state': {}}
         recent_jobs = list(recommended_jobs_qs)
         score_of = lambda job: (match_for(job, request.user, match_context['match_state']) or {}).get('score')
-        recent_jobs.sort(key=lambda job: -(score_of(job) if score_of(job) is not None else -1))
+        recent_jobs.sort(key=lambda job: (-plan_rank(job.plan_id), -(score_of(job) if score_of(job) is not None else -1)))
         recommended_jobs = CandidateJobSerializer(recent_jobs[:6], many=True, context=match_context).data
 
         # Unread notifications

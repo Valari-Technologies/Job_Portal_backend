@@ -16,6 +16,7 @@ from accounts.api.gemini_service import call_gemini, get_gemini_api_key
 from accounts.api.offers import today as local_today
 from accounts.api.views import notify_super_admins_and_moderators
 from accounts.services import nexiv, nexiv_coach
+from accounts.services.plan_perks import plan_rank
 from accounts.services.screening import evaluate_answers, public_questions
 from accounts.services.resume_score import resume_fit, resume_text
 from accounts.services.job_match import open_jobs
@@ -99,7 +100,7 @@ def get_recommended_jobs(candidate, query_text="", search=None):
     """
     search = search or nexiv.read_search(query_text)
     # The same jobs the jobs page lists: not ones from a closed employer account.
-    active_jobs = open_jobs().order_by('-created_at')
+    active_jobs = open_jobs().order_by('-published_at', '-created_at')
     applied_job_ids = set(
         Application.objects.filter(candidate=candidate).values_list('job_id', flat=True)
     )
@@ -110,8 +111,10 @@ def get_recommended_jobs(candidate, query_text="", search=None):
     exact_matches = []
     profile_matches = []
 
+    rank = {}
     for job in active_jobs:
         card = _job_card(job, candidate_skills, applied_job_ids)
+        rank[job.id] = plan_rank(job.plan_id)
         profile_matches.append(card)
 
         # Every filter has to pass; any one search word is enough.
@@ -130,8 +133,9 @@ def get_recommended_jobs(candidate, query_text="", search=None):
                 continue
         exact_matches.append({**card, "score": card["score"] + query_score})
 
-    exact_matches.sort(key=lambda x: (not x["already_applied"], x["score"]), reverse=True)
-    profile_matches.sort(key=lambda x: (not x["already_applied"], x["score"]), reverse=True)
+    # Premium jobs first, then Professional, then Basic; then jobs not yet applied to, then the best fit.
+    exact_matches.sort(key=lambda x: (rank[x["id"]], not x["already_applied"], x["score"]), reverse=True)
+    profile_matches.sort(key=lambda x: (rank[x["id"]], not x["already_applied"], x["score"]), reverse=True)
 
     return exact_matches[:8], profile_matches[:8], specific_requested, search
 

@@ -14,6 +14,21 @@ PERKS = {
 }
 
 
+def plan_rank(plan_id):
+    """Premium 2, Professional 1, Basic or no plan 0. Every list of jobs a candidate sees uses this order first."""
+    return PERKS.get(plan_id, {}).get("search_rank", 0)
+
+
+def plan_rank_expression():
+    """The same rank for a database query: annotate(plan_rank=plan_rank_expression())."""
+    from django.db.models import Case, IntegerField, Value, When
+
+    return Case(
+        *[When(plan_id=plan_id, then=Value(perks["search_rank"])) for plan_id, perks in PERKS.items()],
+        default=Value(0), output_field=IntegerField(),
+    )
+
+
 def is_featured(plan_id):
     return PERKS.get(plan_id, {}).get("featured", False)
 

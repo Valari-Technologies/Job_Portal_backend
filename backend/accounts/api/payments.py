@@ -43,7 +43,7 @@ PLANS = {
         "name": "Professional", "price": 2, "duration_days": 30,
         "credits": 8, "credits_per_job": 2, "recommended": True,
         "features": ["8 Job Posting Credits included", "2 credits per job posting",
-                     "30 days active listing per job", "Featured listing tag",
+                     "30 days active listing per job", "Listed above Basic jobs",
                      "Priority candidate search placement", "Social network sharing"],
     },
     "premium": {

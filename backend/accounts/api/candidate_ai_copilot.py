@@ -1,6 +1,7 @@
 import re
 import json
 import logging
+from django.core.cache import cache
 from django.utils import timezone
 from django.db import transaction
 from django.db.models import Q
@@ -14,7 +15,9 @@ from accounts.models import (
 from accounts.api.gemini_service import call_gemini, get_gemini_api_key
 from accounts.api.offers import today as local_today
 from accounts.api.views import notify_super_admins_and_moderators
-from accounts.services import nexiv
+from accounts.services import nexiv, nexiv_coach
+from accounts.services.screening import evaluate_answers, public_questions
+from accounts.services.resume_score import resume_fit, resume_text
 from accounts.services.job_match import open_jobs
 
 logger = logging.getLogger(__name__)
@@ -49,6 +52,18 @@ def _ai_text(user, prompt, system_instruction):
         return None
     text = (result.get("text") or "").strip()
     return text if result.get("success") and text else None
+
+
+def _ai_json(user, prompt, system_instruction):
+    """An AI reply read as a JSON object, or None. Counts against the same daily limit."""
+    if not get_gemini_api_key() or not nexiv.allow_ai(user, local_today()):
+        return None
+    try:
+        result = call_gemini(prompt, system_instruction=system_instruction, json_mode=True, budget=20)
+    except Exception as llm_err:
+        logger.warning(f"Gemini json reply notice: {llm_err}")
+        return None
+    return nexiv_coach._json(result.get("text")) if result.get("success") else None
 
 
 def _candidate_skill_names(candidate):
@@ -121,7 +136,7 @@ def get_recommended_jobs(candidate, query_text="", search=None):
     return exact_matches[:8], profile_matches[:8], specific_requested, search
 
 
-def apply_job_for_candidate(candidate, job_id, user):
+def apply_job_for_candidate(candidate, job_id, user, note='', screening_answers=None):
     """
     Safely executes a job application for the candidate with atomic guarantees.
     Prevents duplicate submissions, enforces deadlines, and logs AI provenance.
@@ -182,15 +197,24 @@ def apply_job_for_candidate(candidate, job_id, user):
             )
         }
 
-    # The employer's questions have to be answered by the candidate, which the chat cannot do.
+    # The employer's questions are answered by the candidate themselves, never by Nexiv.
+    screening_snapshot = []
     if job.screening_questions:
-        return {
-            "success": False,
-            "message": (
-                f"**'{job.title}'** asks a few screening questions. Open the job page to answer them "
-                "and submit your application."
-            )
-        }
+        if screening_answers is None:
+            return {
+                "success": False,
+                "needs_screening": True,
+                "job_id": job.id,
+                "message": f"**'{job.title}'** asks a few screening questions. I need your answers before I can apply."
+            }
+        screening_snapshot, problem = evaluate_answers(job.screening_questions, screening_answers)
+        if problem:
+            return {
+                "success": False,
+                "needs_screening": True,
+                "job_id": job.id,
+                "message": f"'{job.title}': {problem} The employer may have changed the questions, so open the job page to apply."
+            }
 
     # 5. Create Application in an atomic transaction
     with transaction.atomic():
@@ -199,8 +223,9 @@ def apply_job_for_candidate(candidate, job_id, user):
             candidate=candidate,
             resume=resume_obj,
             application_type='AI_COPILOT',
+            screening_answers=screening_snapshot,
             status=Application.Status.APPLIED,
-            remarks='Applied via Nexiv on candidate instruction'
+            remarks=(note or '').strip()[:600] or 'Applied via Nexiv on candidate instruction'
         )
 
         ApplicationStatusHistory.objects.create(
@@ -328,6 +353,12 @@ class CandidateAICopilotChatView(APIView):
         # 1. DIRECT ACTION EXECUTION: 'APPLY_JOB'
         if command_action == 'APPLY_JOB' and target_job_id:
             apply_res = apply_job_for_candidate(candidate, target_job_id, user)
+            if apply_res.get("needs_screening"):
+                # The employer's questions are the candidate's to answer: show them in a plan card.
+                job = open_jobs().filter(pk=apply_res["job_id"]).first()
+                if job:
+                    card = _job_card(job, _candidate_skill_names(candidate), set())
+                    return self._plan_card(candidate, user, [card], {job.pk: job})
             if apply_res["success"]:
                 reply = (
                     f"🎉 Done! I have submitted your application for **{apply_res['job_title']}** at **{apply_res['company']}**.\n\n"
@@ -350,11 +381,25 @@ class CandidateAICopilotChatView(APIView):
 
         history = nexiv.clean_history(request.data.get('history'))
         context = nexiv.clean_context(request.data.get('context'))
+        # Tamil and Tanglish: the usual rules read an English copy; career answers still see the
+        # candidate's own words so the AI can reply in the same style.
+        original_message = user_message
+        tamil = bool(not command_action and nexiv.is_tamil(user_message))
+        if tamil:
+            user_message = nexiv.normalize(user_message)
+            if nexiv.needs_translation(original_message, user_message):
+                english = _ai_text(user, nexiv.translate_prompt(original_message), nexiv.TRANSLATE_SYSTEM)
+                if english:
+                    user_message = english.splitlines()[0][:300]
         kind = None if command_action else nexiv.intent(user_message)
 
         # Answered straight from the candidate's records, so nothing can be made up.
         if kind == 'job_fit':
             return self._job_fit(candidate, user_message, context)
+        if kind == 'mock':
+            return self._mock(candidate, user_message, context, tamil)
+        if kind == 'plan_apply':
+            return self._plan_apply(candidate, user, user_message, tamil)
         if kind == 'interviews':
             return Response({
                 "reply": nexiv.interviews_answer(candidate, local_today()),
@@ -526,7 +571,7 @@ class CandidateAICopilotChatView(APIView):
             })
 
         if kind == 'career':
-            return self._career(candidate, user_message, history)
+            return self._career(candidate, original_message, history)
 
         # 4. DIRECT ACTION EXECUTION: 'APPLY_JOB' by natural language
         if lower_msg.startswith("apply") or "apply to" in lower_msg or "apply for" in lower_msg:
@@ -536,7 +581,7 @@ class CandidateAICopilotChatView(APIView):
         asked = nexiv.read_search(user_message)
         search = nexiv.follow_up(user_message, asked, context['search'])
         if search is asked and nexiv.looks_like_question(user_message, asked):
-            return self._career(candidate, user_message, history)
+            return self._career(candidate, original_message, history)
 
         exact_matches, profile_matches, specific_requested, search = get_recommended_jobs(candidate, search=search)
         prof_data = get_candidate_profile_summary(candidate)
@@ -550,16 +595,30 @@ class CandidateAICopilotChatView(APIView):
             unapplied = [j for j in recommended if not j['already_applied']]
             if unapplied:
                 reply = (
-                    f"I found **{len(unapplied)}** open {label} for you.\n\n"
-                    f"You can click **Apply with Nexiv** on a card below, or tell me *'Apply to {unapplied[0]['title']}'*."
+                    nexiv.say(
+                        tamil,
+                        f"I found **{len(unapplied)}** open {label} for you.\n\n"
+                        f"You can click **Apply with Nexiv** on a card below, or tell me *'Apply to {unapplied[0]['title']}'*.",
+                        f"**{len(unapplied)}** open {label} kidaichirukku.\n\n"
+                        f"Keela irukkara card-la **Apply with Nexiv** click pannunga, illa *'Apply to {unapplied[0]['title']}'* nu sollunga."
+                    )
                 )
             else:
-                reply = f"You have already applied to every open match for **{label}**."
+                reply = nexiv.say(
+                    tamil,
+                    f"You have already applied to every open match for **{label}**.",
+                    f"**{label}** ku irukkara ella open job-kum neenga already apply pannitinga."
+                )
         elif specific_requested:
             recommended = profile_matches
-            reply = f"There are no open **{nexiv.describe(search)}** right now."
+            reply = nexiv.say(
+                tamil,
+                f"There are no open **{nexiv.describe(search)}** right now.",
+                f"Ippo open **{nexiv.describe(search)}** illa."
+            )
             if recommended:
-                reply += " Here are other openings you could look at:"
+                reply += nexiv.say(tamil, " Here are other openings you could look at:",
+                                   " Vera openings keela irukku:")
         else:
             recommended = profile_matches
             unapplied_count = sum(1 for j in recommended if not j['already_applied'])
@@ -605,6 +664,107 @@ class CandidateAICopilotChatView(APIView):
         return Response({
             "reply": reply,
             "suggested_actions": ["Recommend jobs matching my skills", "When is my interview?"]
+        })
+
+    def _mock(self, candidate, message, context, tamil=False):
+        """Starts a practice interview in the chat window, or asks which job."""
+        job = nexiv.pick_job(candidate, message, context)
+        applied = set(Application.objects.filter(candidate=candidate).values_list('job_id', flat=True))
+        skills = _candidate_skill_names(candidate)
+        if job:
+            return Response({
+                "reply": nexiv.say(
+                    tamil,
+                    f"Let's practise for **{job.title}** at **{nexiv.company_name(job)}**. "
+                    f"I will ask {nexiv_coach.QUESTION_COUNT} questions, one by one. Type your answer to each.",
+                    f"**{job.title}** ({nexiv.company_name(job)}) ku practice pannalam. "
+                    f"{nexiv_coach.QUESTION_COUNT} question oru oru-a kekkuren. Ovvonnukkum answer type pannunga."
+                ),
+                "start_mock_interview": _job_card(job, skills, applied),
+                "suggested_actions": []
+            })
+        jobs = get_recommended_jobs(candidate)[1][:4]
+        return Response({
+            "reply": nexiv.say(
+                tamil,
+                "Which job do you want to practise for? Tap **Practice interview** on a job below, "
+                "or open a job and ask me again.",
+                "Entha job ku practice pannanum? Keela oru job-la **Practice interview** click pannunga, "
+                "illa oru job open panni ennai ketunga."
+            ),
+            "recommended_jobs": jobs,
+            "suggested_actions": ["Track my applications"]
+        })
+
+    def _plan_apply(self, candidate, user, message, tamil=False):
+        """
+        Plans several applications and shows them. Nothing is sent here: the candidate reads,
+        edits and approves in the chat window, which then applies one job at a time.
+        """
+        count, wanted, over = nexiv.plan_request(message)
+        left = nexiv.PLAN_DAILY_LIMIT - cache.get(_plan_key(user), 0)
+        if left <= 0:
+            return Response({
+                "reply": f"Nexiv has already applied to {nexiv.PLAN_DAILY_LIMIT} jobs for you today. "
+                         "That is the daily limit, so please come back tomorrow.",
+                "suggested_actions": ["Track my applications"]})
+        count = min(count, left)
+
+        search = nexiv.read_search(wanted)
+        exact, profile, specific, search = get_recommended_jobs(candidate, search=search)
+        cards = [c for c in (exact if specific else profile) if not c['already_applied']]
+        jobs_by_id = {j.pk: j for j in open_jobs().filter(pk__in=[c['id'] for c in cards])}
+        cards = [c for c in cards if c['id'] in jobs_by_id][:count]
+        if specific is False and not _candidate_skill_names(candidate):
+            return Response({
+                "reply": "Add your skills to your profile first, so I can choose jobs that suit you. "
+                         "Or tell me what to look for, for example *'Apply to 3 React jobs in Chennai'*.",
+                "suggested_actions": ["Complete Profile"]})
+        if not cards:
+            label = nexiv.describe(search) if specific else 'jobs'
+            return Response({
+                "reply": nexiv.say(tamil, f"I found no open {label} that you have not applied to, "
+                                          "and that I can apply to for you.",
+                                   f"Neenga apply pannatha open {label} ethuvum kidaikala."),
+                "suggested_actions": ["Recommend jobs matching my skills", "Track my applications"]})
+
+        return self._plan_card(candidate, user, cards, jobs_by_id, tamil, over)
+
+    def _plan_card(self, candidate, user, cards, jobs_by_id, tamil=False, over=False):
+        """The plan the chat window shows for these jobs. Nothing is sent."""
+        resume = nexiv_coach.pick_resume(candidate)
+        if not resume and any(c['resume_required'] for c in cards):
+            return Response({
+                "reply": "These jobs need a resume, and you have not uploaded one yet. Upload it, then ask me again.",
+                "suggested_actions": ["Upload Resume"]})
+
+        jobs = [jobs_by_id[c['id']] for c in cards]
+        notes = nexiv_coach.clean_plan_notes(
+            _ai_json(user, nexiv_coach.plan_notes_prompt(candidate, jobs, resume), nexiv_coach.COACH_SYSTEM),
+            [j.pk for j in jobs])
+        plan_jobs = []
+        for card, job in zip(cards, jobs):
+            fit = resume_fit(job, candidate, resume)
+            plan_jobs.append({**card, "match": fit['score'], "note": notes[job.pk],
+                              "questions": public_questions(job.screening_questions or [])})
+        extra = f" (I plan at most {nexiv.PLAN_MAX} at a time.)" if over else ''
+        asking = sum(1 for j in plan_jobs if j["questions"])
+        if asking:
+            extra += (f" **{asking}** job(s) ask the employer's screening questions: answer them in the card "
+                      f"yourself, I never answer them for you.")
+        return Response({
+            "reply": nexiv.say(
+                tamil,
+                f"I picked **{len(plan_jobs)}** job(s){extra}. Nothing is sent yet. Read each note, change or remove "
+                f"anything, then approve.",
+                f"**{len(plan_jobs)}** job(s) select panniruken{extra}. Innum edhuvum anuppala. Note-a padichu, "
+                f"venumna maathi, approve pannunga."),
+            "apply_plan": {
+                "resume": resume.file_name if resume else '',
+                "jobs": plan_jobs,
+                "ai_notes": any(notes.values()),
+            },
+            "suggested_actions": []
         })
 
     def _job_fit(self, candidate, message, context):
@@ -679,4 +839,157 @@ class CandidateAICopilotChatView(APIView):
             "confirmation_required": True,
             "target_job": card,
             "suggested_actions": ["Show other options"]
+        })
+
+
+def _job_for_candidate(candidate, job_id, allow_applied=False):
+    """The open job the candidate means, or None. For practice, a job already applied for counts too."""
+    try:
+        job_id = int(job_id)
+    except (TypeError, ValueError):
+        return None
+    jobs = open_jobs().filter(pk=job_id)
+    job = jobs.select_related('hr').first()
+    if not job and allow_applied and Application.objects.filter(candidate=candidate, job_id=job_id).exists():
+        job = Job.objects.select_related('hr').filter(pk=job_id).first()
+    return job
+
+
+class CandidateFitNoteDraftView(APIView):
+    """A draft of "Why are you a good fit for this role?". Nothing is saved; the candidate edits and sends it."""
+    permission_classes = [permissions.IsAuthenticated, IsCandidateRole]
+
+    def post(self, request):
+        candidate = _get_candidate_profile(request.user)
+        if not candidate:
+            return Response({"detail": "Candidate profile not found."}, status=status.HTTP_400_BAD_REQUEST)
+        job = _job_for_candidate(candidate, request.data.get('job_id'))
+        if not job:
+            return Response({"detail": "This job is no longer open."}, status=status.HTTP_404_NOT_FOUND)
+
+        resume = nexiv_coach.pick_resume(candidate, request.data.get('resume_id'))
+        has_text = bool(resume and resume_text(resume))
+        if not has_text and not _candidate_skill_names(candidate):
+            return Response(
+                {"detail": "Upload a text-based resume or add skills to your profile first, so I have facts to write from."},
+                status=status.HTTP_400_BAD_REQUEST)
+
+        text = _ai_text(request.user, nexiv_coach.fit_note_prompt(candidate, job, resume), nexiv_coach.COACH_SYSTEM)
+        note = nexiv_coach.clean_note(text)
+        if not note:
+            return Response(
+                {"detail": "I can't write a draft right now. Please write your note yourself or try again later."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        return Response({"note": note, "used_resume": has_text})
+
+
+class CandidateMockInterviewView(APIView):
+    """
+    A practice interview, one question at a time. The chat window keeps the questions and
+    answers; nothing is stored, so there is no record the candidate or a recruiter can see.
+    action 'start' -> questions, 'feedback' -> feedback on one answer, 'summary' -> the end report.
+    """
+    permission_classes = [permissions.IsAuthenticated, IsCandidateRole]
+
+    def post(self, request):
+        candidate = _get_candidate_profile(request.user)
+        if not candidate:
+            return Response({"detail": "Candidate profile not found."}, status=status.HTTP_400_BAD_REQUEST)
+        job = _job_for_candidate(candidate, request.data.get('job_id'), allow_applied=True)
+        if not job:
+            return Response({"detail": "This job is not available for practice."}, status=status.HTTP_404_NOT_FOUND)
+        action = request.data.get('action')
+        if action == 'start':
+            return self._start(request.user, candidate, job)
+        if action == 'feedback':
+            return self._feedback(request.user, candidate, job, request.data)
+        if action == 'summary':
+            return self._summary(request.user, job, request.data)
+        return Response({"detail": "Unknown action."}, status=status.HTTP_400_BAD_REQUEST)
+
+    def _start(self, user, candidate, job):
+        key = f'nexiv-mock:{user.pk}:{local_today().isoformat()}'
+        used = cache.get(key, 0)
+        if used >= nexiv_coach.INTERVIEWS_PER_DAY:
+            return Response(
+                {"detail": f"You have practised {used} interviews today. Please come back tomorrow."},
+                status=status.HTTP_429_TOO_MANY_REQUESTS)
+        cache.set(key, used + 1, 60 * 60 * 24)
+        data = _ai_json(user, nexiv_coach.question_prompt(candidate, job, get_candidate_profile_summary(candidate)),
+                        nexiv_coach.COACH_SYSTEM)
+        questions = nexiv_coach.clean_questions(data, job)
+        ai = bool(questions)
+        return Response({
+            "job": {"id": job.id, "title": job.title, "company": nexiv.company_name(job)},
+            "questions": questions or nexiv_coach.fallback_questions(job),
+            # False when the questions are the fixed ones, so the window can say feedback may be limited.
+            "ai": ai,
+        })
+
+    def _feedback(self, user, candidate, job, data):
+        question = str(data.get('question') or '').strip()[:300]
+        answer = str(data.get('answer') or '').strip()[:nexiv_coach.ANSWER_LIMIT]
+        if not question:
+            return Response({"detail": "Question is missing."}, status=status.HTTP_400_BAD_REQUEST)
+        if len(answer) < 3:
+            return Response({"detail": "Please type your answer first."}, status=status.HTTP_400_BAD_REQUEST)
+        parsed = nexiv_coach.clean_feedback(
+            _ai_json(user, nexiv_coach.feedback_prompt(candidate, job, question, answer), nexiv_coach.COACH_SYSTEM))
+        if not parsed:
+            return Response(
+                {"detail": "I couldn't review that answer right now. You can try again or skip this question."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        score, good, improve = parsed
+        return Response({"score": score, "good": good, "improve": improve})
+
+    def _summary(self, user, job, data):
+        rounds = nexiv_coach.clean_rounds(data.get('rounds'))
+        if not rounds:
+            return Response({"detail": "Nothing to summarise."}, status=status.HTTP_400_BAD_REQUEST)
+        parsed = None
+        if any(not r['skipped'] and r['answer'] for r in rounds):
+            parsed = _ai_json(user, nexiv_coach.summary_prompt(job, rounds), nexiv_coach.COACH_SYSTEM)
+        return Response({
+            "summary": nexiv_coach.summary_text(job, rounds, parsed),
+            "average": nexiv_coach.average(rounds),
+        })
+
+
+def _plan_key(user):
+    return f'nexiv-plan:{user.pk}:{local_today().isoformat()}'
+
+
+class CandidateApplyPlanRunView(APIView):
+    """
+    Sends ONE application the candidate approved in a plan. The chat window calls this once per
+    job, so the candidate can press Stop between jobs. The job is checked again here, and
+    Nexiv sends at most PLAN_DAILY_LIMIT applications a day.
+    """
+    permission_classes = [permissions.IsAuthenticated, IsCandidateRole]
+
+    def post(self, request):
+        candidate = _get_candidate_profile(request.user)
+        if not candidate:
+            return Response({"detail": "Candidate profile not found."}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            job_id = int(request.data.get('job_id'))
+        except (TypeError, ValueError):
+            return Response({"detail": "Job is missing."}, status=status.HTTP_400_BAD_REQUEST)
+        key = _plan_key(request.user)
+        used = cache.get(key, 0)
+        if used >= nexiv.PLAN_DAILY_LIMIT:
+            return Response({"status": "SKIPPED", "message": "Daily limit reached."})
+        note = nexiv_coach.clean_note(str(request.data.get('note') or ''))
+        answers = request.data.get('screening_answers')
+        result = apply_job_for_candidate(
+            candidate, job_id, request.user, note=note,
+            screening_answers=answers if isinstance(answers, dict) else None)
+        if result.get("success"):
+            cache.set(key, used + 1, 60 * 60 * 24)
+        message = re.sub(r'[*_]|\n.*', '', result.get("message") or '').strip()
+        return Response({
+            "status": "APPLIED" if result.get("success") else "SKIPPED",
+            "message": message,
+            "title": result.get("job_title", ''),
+            "company": result.get("company", ''),
         })

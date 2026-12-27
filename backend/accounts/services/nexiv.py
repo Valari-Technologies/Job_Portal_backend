@@ -18,7 +18,7 @@ TEXT_LIMIT = 500
 AI_DAILY_LIMIT = 60
 
 WORK_MODES = {
-    'remote': r'\b(remote|work from home|wfh)\b',
+    'remote': r'\b(remote|work from home|wfh|veetula irundhu|veettula irundhu|veetu la irundhu)\b',
     'hybrid': r'\bhybrid\b',
     'onsite': r'\b(on[\s-]?site|work from office|in[\s-]office)\b',
 }
@@ -28,7 +28,7 @@ JOB_TYPES = {
     'intern': r'\bintern(ship)?s?\b',
     'contract': r'\bcontract\b',
 }
-FRESHER = r'\b(freshers?|entry[\s-]level|no experience)\b'
+FRESHER = r'\b(freshers?|entry[\s-]level|no experience|experience illa(ma|mal)?|anubavam illa(ma|mal)?)\b'
 
 FILLER_WORDS = {
     'job', 'jobs', 'in', 'at', 'for', 'the', 'a', 'an', 'me', 'show', 'find', 'recommend', 'matching', 'my',
@@ -38,6 +38,14 @@ FILLER_WORDS = {
     'completion', 'detail', 'details', 'about', 'mine', 'to', 'only', 'just', 'ones', 'one', 'some', 'any', 'new',
     'latest', 'also', 'and', 'or', 'other', 'more', 'options', 'work', 'near', 'looking', 'need', 'i', 'im',
     'interested', 'there', 'have', 'you', 'of', 'with', 'on', 'from', 'them', 'those', 'these', 'role', 'roles',
+    # Tamil words written in English letters ("Tanglish"): they are never part of a job name.
+    'la', 'le', 'il', 'ula', 'ku', 'ke', 'ah', 'aa', 'nu', 'irukka', 'iruka', 'irukkaa', 'irukaa', 'irukku',
+    'iruku', 'irukkum', 'venum', 'vendum', 'veenum', 'pakkam', 'pakka', 'velai', 'vela', 'kidaikuma',
+    'kidaikkuma', 'kidaikum', 'kidaikkum', 'kudu', 'kudunga', 'kaattu', 'kaatu', 'kaattunga', 'kaatunga',
+    'kaamingu', 'kaaminga', 'sollu', 'sollunga', 'enakku', 'enaku', 'ennoda', 'naan', 'nan', 'oru', 'ella',
+    'ellam', 'thevai', 'theriyuma', 'ethavathu', 'edhavathu', 'ethaavathu', 'mattum', 'mattume', 'pannanum',
+    'panna', 'pannunga', 'seiya', 'iruntha', 'irundha', 'irukka', 'dhan', 'than', 'enna', 'ethu', 'edhu',
+    'ippo', 'inga', 'anga', 'ennaku', 'unga', 'epdi', 'eppadi',
 }
 
 ORDINALS = {'first': 0, '1st': 0, 'second': 1, '2nd': 1, 'third': 2, '3rd': 2, 'fourth': 3, '4th': 3,
@@ -47,10 +55,125 @@ CAREER = (r'\b(how (do|to|can|should|would)|tips?|advice|advise|prepare|preparat
           r'what (is|are) (a|an)\b|explain|difference between|improve|negotiat\w*|'
           r'career (path|change|advice|guidance)|should i|help me (write|answer|with)|'
           r'interview questions?|cover letter)')
+MOCK = (r'\b(mock|practi[cs]e)\b.{0,30}\binterviews?\b|\binterviews?\b.{0,30}\b(mock|practi[cs]e)\b|'
+        r'\binterview (prep|preparation) with (me|nexiv)\b')
+# "Apply to 5 jobs", "auto apply", "apply to jobs for me": several jobs, so Nexiv plans first.
+# "Apply to Frontend Developer" is one named job and keeps the old single-job path.
+AGENT_APPLY = (r'\bauto[\s-]?apply\b|'
+               r'\bapply\s+(to|for)\s+(me\s+)?(the\s+)?(\d+|few|some|several|multiple|best|top|all|jobs|openings|matching)\b|'
+               r'\bapply\s+(to|for)\s+jobs?\s+for\s+me\b|'
+               r'\b\d+\s+(\w+\s+){0,3}jobs?\b.*\bapply\b')
+PLAN_MAX = 5
+PLAN_DAILY_LIMIT = 15
 JOB_FIT = (r'(\bwhy\b.*\b(suit|match|fit|recommend)\w*|'
            r'\b(am i|do i)\b.*\b(fit|match|eligible|suitable|qualif\w*)\b|'
            r'\bam i missing\b|\bmissing skills?\b|\bskills? (am i|do i) (missing|lack|need)\b|'
            r'\b(does|is) (this|that|it)( job| one)? (suit|match|fit|right|good)\w*)')
+
+
+# ---------------------------------------------------------------- Tamil and Tanglish
+
+TAMIL_LETTERS = r'[\u0B80-\u0BFF]'
+# Tamil script words for places and common job words. A word is matched even with an ending on it.
+TAMIL_WORDS = {
+    'சென்னை': 'Chennai', 'கோயம்புத்தூர்': 'Coimbatore', 'கோவை': 'Coimbatore', 'மதுரை': 'Madurai',
+    'திருச்சி': 'Tiruchirappalli', 'சேலம்': 'Salem', 'திருநெல்வேலி': 'Tirunelveli', 'ஈரோடு': 'Erode',
+    'வேலூர்': 'Vellore', 'திருப்பூர்': 'Tiruppur', 'தமிழ்நாடு': 'Tamil Nadu',
+    'வேலைகள்': 'jobs', 'வேலை': 'jobs', 'ஃப்ரெஷர்': 'fresher', 'பிரெஷர்': 'fresher',
+    'நேர்காணல்': 'interview', 'சலுகை': 'offer', 'எனக்கு': 'my', 'காட்டு': 'show',
+}
+# Tanglish words that are only ever Tamil, so one of them is enough to tell the message is Tanglish.
+TANGLISH_MARKERS = {
+    'irukka', 'iruka', 'irukkaa', 'irukaa', 'irukku', 'iruku', 'venum', 'vendum', 'veenum', 'pakkam', 'velai',
+    'kidaikuma', 'kidaikkuma', 'kidaikum', 'kaattu', 'kaatu', 'kaattunga', 'kaatunga', 'kaamingu', 'kaaminga',
+    'sollu', 'sollunga', 'enakku', 'enaku', 'ennoda', 'theriyuma', 'pannanum', 'pannunga', 'vandhucha',
+    'vanthucha', 'vandhuruka', 'vandhuruku', 'eppo', 'eppadi', 'epdi', 'illa', 'illai', 'thevai', 'ethavathu',
+    'edhavathu', 'ippo', 'veetula', 'anubavam', 'sambalam', 'vanakkam',
+}
+# Tanglish phrases and what they mean in English, applied before the usual rules read the message.
+TANGLISH_PHRASES = (
+    (r'\bveet?t?u?(la|ula|il)?\s*(irundhu|irunthu)\b', ' work from home '),
+    (r'\b(anubavam|experience|exp)\s*(illa(ma|mal)?|illai)\b', ' fresher '),
+    (r'\b(kaattu|kaatu|kaamingu|kaaminga|kaattunga|kaatunga|sollu|sollunga|kudunga)\b', ' show '),
+    (r'\b(enakku|enaku|ennoda|ennaku)\b', ' my '),
+    (r'\b(vandhucha|vanthucha|vandhuruka|vandhuruku|vanthiruka|vandhirukka|vanthirukka)\b', ' received '),
+    (r'\b(irukka|iruka|irukkaa|irukaa|irukku|iruku|irukkum)\b', ' any '),
+    (r'\b(save|saved)\s*(panna|pannina|pannathu|panni vacha)\b', ' saved '),
+    (r'\b(practi[cs]e)\s*(pannanum|panna|pannalama|pannu|pannunga)\b', ' practice '),
+    (r'\b(pakkam|pakka)\b', ' near '),
+    (r'\b(velai|vela)\b', ' jobs '),
+    (r'\b(venum|vendum|veenum)\b', ' want '),
+    (r'\b(la|le|ula|ku|ke)\b', ' '),
+)
+
+
+def is_tamil(message):
+    """Whether the message is Tamil script or Tanglish."""
+    if re.search(TAMIL_LETTERS, message):
+        return True
+    return bool(set(re.findall(r'[a-z]+', message.lower())) & TANGLISH_MARKERS)
+
+
+def normalize(message):
+    """Tamil and Tanglish words as plain English, so the usual rules can read the message."""
+    text = message
+    for tamil, english in sorted(TAMIL_WORDS.items(), key=lambda item: -len(item[0])):
+        text = text.replace(tamil, f' {english} ')
+    text = re.sub(TAMIL_LETTERS + '+', ' ', text)
+    text = text.lower()
+    for pattern, english in TANGLISH_PHRASES:
+        text = re.sub(pattern, english, text)
+    return re.sub(r'\s+', ' ', text).strip() or message
+
+
+def say(tamil, english, tanglish):
+    """The Tanglish line when the candidate wrote Tanglish, else the English one. Facts stay the same."""
+    return tanglish if tamil else english
+
+
+def _job_words():
+    words = cache.get('nexiv-job-words')
+    if words is None:
+        words = set()
+        for job in open_jobs().select_related('hr').prefetch_related('job_skills__skill'):
+            for text in [job.title, (job.hr.company_name if job.hr else '')] + [js.skill.name for js in job.job_skills.all()]:
+                words.update(re.sub(r'[^a-z0-9+#]', '', w) for w in (text or '').lower().split())
+        words.discard('')
+        cache.set('nexiv-job-words', words, 300)
+    return words
+
+
+def needs_translation(original, normalized):
+    """
+    Whether the fixed rules could not read a Tamil or Tanglish message, so the AI
+    should turn it into English first. Plain job searches are never sent to the AI.
+    """
+    if intent(normalized):
+        return False
+    if re.search(TAMIL_LETTERS, normalize_script_left(original)):
+        return True
+    keywords = read_search(normalized)['keywords'].split()
+    known = _job_words()
+    return any(word not in known for word in keywords)
+
+
+def normalize_script_left(message):
+    """Tamil letters still left after the known Tamil words are replaced."""
+    for tamil in sorted(TAMIL_WORDS, key=len, reverse=True):
+        message = message.replace(tamil, ' ')
+    return message
+
+
+TRANSLATE_SYSTEM = 'You translate short job portal messages written in Tamil or Tanglish into plain English.'
+
+
+def translate_prompt(message):
+    return (
+        'Translate this message from a job seeker into one short plain English sentence.\n'
+        'Keep job titles, skills, company names and place names exactly as they are. '
+        'Do not add anything that is not in the message. Reply with the English sentence only.\n\n'
+        f'Message: {message[:300]}'
+    )
 
 
 # ---------------------------------------------------------------- input
@@ -105,11 +228,15 @@ def allow_ai(user, day):
 # ---------------------------------------------------------------- understanding
 
 def intent(message):
-    """'job_fit', 'interviews', 'offers', 'saved', 'career', or None for everything else."""
+    """'job_fit', 'mock', 'interviews', 'offers', 'saved', 'career', or None for everything else."""
     text = message.lower()
     career = re.search(CAREER, text)
     if re.search(JOB_FIT, text) and 'profile' not in text:
         return 'job_fit'
+    if re.search(MOCK, text):
+        return 'mock'
+    if re.search(AGENT_APPLY, text) and not career:
+        return 'plan_apply'
     if re.search(r'\binterviews?\b', text) and not career and re.search(
             r'\b(my|when|any|next|upcoming|schedul\w*|show|eppo|have|time|date|link|where)\b', text):
         return 'interviews'
@@ -121,6 +248,16 @@ def intent(message):
     if career:
         return 'career'
     return None
+
+
+def plan_request(message):
+    """(how many jobs, the message without the apply words) for "apply to 5 fresher react jobs"."""
+    text = message.lower()
+    found = re.search(r'\b(\d+)\b', text)
+    count = min(max(int(found.group(1)), 1), PLAN_MAX) if found else PLAN_MAX
+    text = re.sub(r'\b(auto[\s-]?apply|apply|submit|applications?|for me|to|for|best|top|few|some|several|'
+                  r'multiple|all|matching|\d+)\b', ' ', text)
+    return count, re.sub(r'\s+', ' ', text).strip(), bool(found and int(found.group(1)) > PLAN_MAX)
 
 
 def read_search(message):
@@ -357,7 +494,7 @@ def career_prompt(message, history, facts):
         f'Conversation so far:\n{talk or "(new conversation)"}\n\n'
         f'Candidate: {message}\n\n'
         'Answer this question about jobs or careers in at most 120 words. Plain text; "•" bullets are fine, '
-        'no headings or tables. Reply in the language and style the candidate used. Use only the facts above '
+        'no headings or tables. Reply in the language and style the candidate used (if they wrote Tamil or Tanglish, reply in simple Tanglish: Tamil in English letters). Use only the facts above '
         'about the candidate. Do not invent jobs, companies, salaries or numbers, and do not say you have done '
         'anything. If the question is not about jobs or careers, say you can only help with those.'
     )

@@ -1,6 +1,6 @@
 from django.urls import path
 from rest_framework_simplejwt.views import TokenRefreshView
-from .candidate_ai_copilot import CandidateAICopilotChatView
+from .candidate_ai_copilot import CandidateAICopilotChatView, CandidateFitNoteDraftView, CandidateMockInterviewView, CandidateApplyPlanRunView
 from .candidate_ai_resume import CandidateAIResumeAnalyzeView, CandidateAIResumeSaveTailoredView
 from .views import (
     CandidateRegisterView,
@@ -439,6 +439,9 @@ urlpatterns = [
     path('candidate/interviews/<int:pk>/reschedule/', CandidateInterviewRescheduleView.as_view(), name='candidate_interview_reschedule'),
     path('candidate/dashboard/', CandidateDashboardView.as_view(), name='candidate_dashboard'),
     path('candidate/ai-copilot/chat/', CandidateAICopilotChatView.as_view(), name='candidate_ai_copilot_chat'),
+    path('candidate/ai-copilot/fit-note/', CandidateFitNoteDraftView.as_view(), name='candidate_fit_note_draft'),
+    path('candidate/ai-copilot/apply-plan/run/', CandidateApplyPlanRunView.as_view(), name='candidate_apply_plan_run'),
+    path('candidate/ai-copilot/mock-interview/', CandidateMockInterviewView.as_view(), name='candidate_mock_interview'),
     path('candidate/ai-resume/analyze/', CandidateAIResumeAnalyzeView.as_view(), name='candidate_ai_resume_analyze'),
     path('candidate/ai-resume/save-tailored/', CandidateAIResumeSaveTailoredView.as_view(), name='candidate_ai_resume_save_tailored'),
 

@@ -3497,6 +3497,18 @@ class CandidateProfileDetailView(APIView):
 
         data = request.data
         # Checked before anything is saved, so a refused request changes nothing.
+        if 'fullName' in data or 'full_name' in data:
+            if not str(data.get('fullName') or data.get('full_name') or '').strip():
+                return Response({"detail": "Full name is required."}, status=status.HTTP_400_BAD_REQUEST)
+        if 'phone' in data or 'phone_number' in data:
+            new_phone = re.sub(r'[\s\-()]', '', str(data.get('phone') or data.get('phone_number') or ''))
+            old_phone = re.sub(r'[\s\-()]', '', str(candidate_profile.phone or user.phone_number or ''))
+            # A number already on file is left alone; a new or changed one must be a real mobile number.
+            if new_phone and new_phone != old_phone and not re.match(r'^(\+?91|0)?[6-9]\d{9}$', new_phone):
+                return Response(
+                    {"detail": "Enter a valid 10-digit mobile number, for example 9876543210 or +91 9876543210."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
         links = data.get('links') if isinstance(data.get('links'), dict) else {}
         for key, label in (('github', 'GitHub'), ('linkedin', 'LinkedIn'), ('portfolio', 'portfolio')):
             address = str(links.get(key) or '').strip()
@@ -3737,6 +3749,21 @@ class CandidateResumeListView(APIView):
         # File size check (max 10MB)
         if file_obj.size > 10 * 1024 * 1024:
             return Response({"detail": "File size exceeds 10MB limit."}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Only real PDF / Word files: the extension and the first bytes must both agree.
+        ext = (file_obj.name or '').lower().rsplit('.', 1)[-1] if '.' in (file_obj.name or '') else ''
+        head = file_obj.read(1024)
+        file_obj.seek(0)
+        looks_like = (
+            (ext == 'pdf' and b'%PDF' in head)
+            or (ext == 'docx' and head.startswith(b'PK'))
+            or (ext == 'doc' and head.startswith(b'\xd0\xcf\x11\xe0'))
+        )
+        if not looks_like:
+            return Response(
+                {"detail": "Only PDF, DOC or DOCX resume files can be uploaded."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         candidate_profile = request.user.candidate_profile
         file_name = data_name = request.data.get('file_name') or file_obj.name

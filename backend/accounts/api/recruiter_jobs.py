@@ -18,6 +18,7 @@ from ..services.job_closed import inform_waiting_applicants, waiting_application
 from ..services.screening import clean_questions
 from .permissions import IsHRRole
 from .views import (
+    employer_can_publish_instantly, latest_rejection_reason,
     _set_job_employment_type, _set_job_location, _set_job_skills,
     notify_super_admins_and_moderators,
 )
@@ -171,7 +172,7 @@ def _apply_form(job, data):
 
 def _edit_needs_review(job):
     """True when saving a change to this live job sends it back for admin approval."""
-    return job.status == Job.Status.PUBLISHED and job.hr.trust_level not in ('TRUSTED', 'HIGH')
+    return job.status == Job.Status.PUBLISHED and not employer_can_publish_instantly(job.hr)
 
 
 class RecruiterJobDetailView(APIView):
@@ -186,6 +187,7 @@ class RecruiterJobDetailView(APIView):
             "status": job.status,
             "form": _form_data(job),
             "edit_needs_review": _edit_needs_review(job),
+            "rejection_reason": latest_rejection_reason(job),
         })
 
     def patch(self, request, pk):

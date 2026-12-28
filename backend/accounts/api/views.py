@@ -138,7 +138,7 @@ class AdminCreateUserView(generics.CreateAPIView):
             hr_name = new_user.get_full_name() or new_user.username or new_user.email
             notify_super_admins_and_moderators(
                 notification_type='HR_CREATED_BY_ADMIN',
-                title=f"New HR Created: {hr_name}",
+                title=f"New HR Created: {hr_name} by Admin: {admin_name}",
                 message=f"Admin '{admin_name}' created HR account '{hr_name}' ({new_user.email}).",
                 reference_type='User',
                 reference_id=new_user.id,
@@ -596,12 +596,21 @@ class AccountDeleteView(APIView):
         if confirmation_text != 'DELETE':
             return Response({"detail": "Please type DELETE to confirm."}, status=status.HTTP_400_BAD_REQUEST)
 
+        who = f"{user.get_full_name() or user.username} ({user.email})"
+        was_candidate = user.role == User.Role.CANDIDATE
         user.status = User.Status.DELETED
         user.is_active = False
         user.save()
         # Free the email, phone and Google link, as every other way of deleting an account does.
         from .serializers import release_deleted_user_identity
         release_deleted_user_identity(user)
+        if was_candidate:
+            notify_super_admins_and_moderators(
+                notification_type='CANDIDATE_ACCOUNT_DELETED',
+                title='Candidate deleted their account',
+                message=f"Candidate '{who}' deleted their own account.",
+                reference_type='User', reference_id=user.id,
+            )
 
         return Response({
             "success": True,
@@ -808,9 +817,27 @@ class EmployerProfileView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
+        watched = {
+            'company name': 'company_name', 'company email': 'company_email',
+            'company phone': 'company_phone', 'website': 'company_website',
+            'address': 'company_address',
+        }
+        before = {label: (getattr(profile, attr, '') or '') for label, attr in watched.items()}
         serializer = EmployerProfileSerializer(profile, data=request.data, partial=True, context={'request': request})
         serializer.is_valid(raise_exception=True)
         serializer.save()
+        profile.refresh_from_db()
+        changed = [
+            label for label, attr in watched.items()
+            if str(before[label]).strip() != str(getattr(profile, attr, '') or '').strip()
+        ]
+        if changed:
+            notify_super_admins_and_moderators(
+                notification_type='COMPANY_PROFILE_UPDATED',
+                title='Company profile updated',
+                message=f"'{profile.company_name or request.user.email}' changed its {', '.join(changed)}.",
+                reference_type='User', reference_id=request.user.id, hr_user=request.user,
+            )
 
         # Handle company_logo / profile_photo updates cleanly (supports data URLs, URLs, or clearing)
         if 'company_logo' in request.data or 'profile_photo' in request.data:
@@ -2140,6 +2167,56 @@ class JobReviewQueueView(generics.ListAPIView):
         return queryset
 
 
+def _email_job_decision(job, action, reason, request):
+    """Tell the recruiter by email that their job was approved or rejected. Never breaks the review."""
+    try:
+        from django.utils.html import escape
+        from .email_utils import _render_black_bold_html, _resolve_frontend_origin, send_platform_email
+
+        user = job.hr.user
+        name = user.get_full_name() or job.hr.company_name or user.email
+        approved = action == 'APPROVED'
+        url = f"{_resolve_frontend_origin(request)}/recruiter/jobs"
+        if approved:
+            heading = "Your job is live"
+            lines = [f"Your job <strong>{escape(job.title)}</strong> was approved. Candidates can see it and apply now."]
+            plain = f"Hello {name},\n\nYour job '{job.title}' was approved. Candidates can see it and apply now.\n\nView your jobs: {url}\n\nBest regards,\nTN Jobz\n"
+            subject = f"TN Jobz: Your job '{job.title}' is live"
+        else:
+            heading = "Your job needs changes"
+            lines = [
+                f"Your job <strong>{escape(job.title)}</strong> was not approved.",
+                f"<strong>Reason:</strong> {escape(reason)}",
+                "Edit the job and submit it again. It does not use another credit.",
+            ]
+            plain = (
+                f"Hello {name},\n\nYour job '{job.title}' was not approved.\nReason: {reason}\n\n"
+                f"Edit the job and submit it again (it does not use another credit): {url}\n\nBest regards,\nTN Jobz\n"
+            )
+            subject = f"TN Jobz: Your job '{job.title}' needs changes"
+        html = _render_black_bold_html(
+            heading=heading,
+            body_paragraphs_html=[f"Hello <strong>{escape(name)}</strong>,", *lines],
+            details_rows=[("Job", job.title), ("Decision", "Approved" if approved else "Rejected")],
+            cta_label="Open my jobs", cta_url=url,
+        )
+        _sent, error = send_platform_email(user.email, subject, plain, html_message=html)
+        if error:
+            print(f"[JOB DECISION EMAIL ERROR] job {job.id}: {error}")
+    except Exception as exc:
+        print(f"[JOB DECISION EMAIL ERROR] job {job.id}: {exc}")
+
+
+def latest_rejection_reason(job):
+    """Why the Super Admin last rejected this job, for the recruiter to read. Empty if it is not rejected."""
+    if job.status != Job.Status.REJECTED:
+        return ''
+    for review in sorted(job.reviews.all(), key=lambda r: (r.created_at, r.id), reverse=True):
+        if review.action == 'REJECTED':
+            return review.reason or review.notes or ''
+    return ''
+
+
 class JobReviewDecisionView(APIView):
     """
     Endpoint for the Super Admin to approve or reject a posted job.
@@ -2191,6 +2268,15 @@ class JobReviewDecisionView(APIView):
                         status=status.HTTP_400_BAD_REQUEST,
                     )
 
+            if action == 'APPROVED' and job.application_deadline and job.application_deadline < timezone.now().date():
+                return Response(
+                    {"detail": (
+                        f"Cannot approve: the application deadline ({job.application_deadline}) has already passed. "
+                        "Ask the recruiter to edit the job and set a new deadline."
+                    )},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
             # Prevent duplicate decisions if job is already decided
             if job.status not in ['PENDING_REVIEW', 'DRAFT', 'REJECTED']:
                 if action == 'APPROVED' and job.status == 'PUBLISHED':
@@ -2228,6 +2314,7 @@ class JobReviewDecisionView(APIView):
                 reference_type='Job',
                 reference_id=job.id
             )
+            transaction.on_commit(lambda: _email_job_decision(job, action, reason, request))
             notify_creator_admin(
                 job.hr.user, 'JOB_REVIEW_DECISION', f"Recruiter job {action.lower()}: {job.title}",
                 f"Super Admin {action.lower()} '{job.title}' from {job.hr.company_name or job.hr.user.email}.",
@@ -2310,7 +2397,7 @@ class EmployerJobSubmitView(APIView):
             )
 
         with transaction.atomic():
-            if hr_profile.trust_level in ['TRUSTED', 'HIGH']:
+            if employer_can_publish_instantly(hr_profile):
                 job.status = Job.Status.PUBLISHED
                 job.published_at = timezone.now()
             else:
@@ -2650,6 +2737,15 @@ class SkillPublicListView(generics.ListAPIView):
         if search:
             queryset = queryset.filter(name__icontains=search)
         return queryset
+
+
+def employer_can_publish_instantly(hr_profile):
+    """Trusted employers skip review, but only while they are verified and their account is active."""
+    return (
+        hr_profile.trust_level in ('TRUSTED', 'HIGH')
+        and hr_profile.verification_status == 'APPROVED'
+        and hr_profile.user.status == User.Status.ACTIVE
+    )
 
 
 def notify_super_admins_and_moderators(notification_type, title, message, reference_type=None, reference_id=None, hr_user=None):
@@ -3934,23 +4030,34 @@ class CandidateJobDetailView(generics.RetrieveAPIView):
 
         user = self.request.user
         if user and user.is_authenticated:
-            if getattr(user, 'role', '') in ['HR', 'ADMIN', 'MODERATOR']:
+            if getattr(user, 'role', '') in ['ADMIN', 'MODERATOR', 'SUPER_ADMIN']:
                 return Job.objects.all()
+            if getattr(user, 'role', '') == 'HR':
+                # A recruiter sees their own jobs in any state, other companies' only once live.
+                return Job.objects.filter(
+                    Q(hr__user=user)
+                    | Q(status=Job.Status.PUBLISHED, hr__user__is_active=True)
+                    | Q(status=Job.Status.EXPIRED, published_at__isnull=False)
+                ).distinct()
             if hasattr(user, 'candidate_profile'):
                 applied_job_ids = list(Application.objects.filter(candidate=user.candidate_profile).values_list('job_id', flat=True))
                 return Job.objects.filter(
                     Q(status=Job.Status.PUBLISHED, hr__user__is_active=True) |
                     Q(id__in=applied_job_ids) |
-                    Q(status=Job.Status.EXPIRED)
+                    Q(status=Job.Status.EXPIRED, published_at__isnull=False)
                 ).distinct()
+        # Expired only counts if the job was once live: a job that expired while waiting for review was never approved.
         return Job.objects.filter(
             Q(status=Job.Status.PUBLISHED, hr__user__is_active=True) |
-            Q(status=Job.Status.EXPIRED)
+            Q(status=Job.Status.EXPIRED, published_at__isnull=False)
         )
 
     def get_serializer_context(self):
         # Ask for the resume match, one resume read for the whole page.
-        return {**super().get_serializer_context(), 'with_match': True}
+        # ?resume_id= scores one of the candidate's other resumes instead of the default.
+        raw = self.request.query_params.get('resume_id', '') if self.request else ''
+        resume_id = int(raw) if str(raw).isdigit() else None
+        return {**super().get_serializer_context(), 'with_match': True, 'resume_id': resume_id}
 
     def retrieve(self, request, *args, **kwargs):
         job = self.get_object()
@@ -5398,7 +5505,7 @@ class RecruiterJobListView(APIView):
         jobs = Job.objects.filter(hr=user.hr_profile).select_related(
             'category', 'work_mode', 'hr', 'department'
         ).prefetch_related(
-            'job_locations__location', 'job_skills__skill', 'job_employment_types__employment_type'
+            'job_locations__location', 'job_skills__skill', 'job_employment_types__employment_type', 'reviews'
         ).order_by('-id')
 
         results = []
@@ -5424,6 +5531,7 @@ class RecruiterJobListView(APIView):
                 "skills": skills,
                 "status": j.status,
                 "status_label": j.get_status_display(),
+                "rejection_reason": latest_rejection_reason(j),
                 "can_share": j.status == Job.Status.PUBLISHED and is_featured(j.plan_id),
                 "deadline": j.application_deadline.isoformat() if j.application_deadline else "",
                 # The day it went live; drafts and jobs awaiting review show the day they were created.
@@ -5535,7 +5643,7 @@ class RecruiterJobListView(APIView):
         # 10. Status: DRAFT when saved as draft; otherwise PUBLISHED for TRUSTED/HIGH or PENDING_REVIEW
         if is_draft_request:
             initial_status = Job.Status.DRAFT
-        elif hr_profile.trust_level in ['TRUSTED', 'HIGH']:
+        elif employer_can_publish_instantly(hr_profile):
             initial_status = Job.Status.PUBLISHED
         else:
             initial_status = Job.Status.PENDING_REVIEW
@@ -5562,6 +5670,7 @@ class RecruiterJobListView(APIView):
             responsibilities=responsibilities_text,
             requirements=requirements_text,
             status=initial_status,
+            published_at=timezone.now() if initial_status == Job.Status.PUBLISHED else None,
             screening_questions=screening,
             plan_id='' if is_draft_request else credit_state['plan_data'].get('id', ''),
         )

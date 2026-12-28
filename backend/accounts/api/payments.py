@@ -23,7 +23,7 @@ from rest_framework.views import APIView
 
 from ..models import HRProfile, PaymentOrder
 from ..services.plan_perks import PERKS
-from .views import _compute_recruiter_commerce_state
+from .views import _compute_recruiter_commerce_state, notify_super_admins_and_moderators
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +138,19 @@ def _lock(order_id):
     return order, HRProfile.objects.select_for_update().get(pk=order.hr_id)
 
 
+def _tell_super_admins_paid(hr, order, rupees):
+    """Tell the Super Admin a recruiter paid. Never lets a notification problem touch the payment."""
+    try:
+        notify_super_admins_and_moderators(
+            notification_type='PAYMENT_RECEIVED',
+            title=f"Payment received: {order.plan_name}",
+            message=f"'{hr.company_name or hr.user.email}' paid \u20b9{rupees} for the {order.plan_name} plan.",
+            reference_type='PaymentOrder', reference_id=order.pk, hr_user=hr.user,
+        )
+    except Exception:
+        logger.exception("Could not notify Super Admins about payment %s", order.pk)
+
+
 def _activate_plan(order_id, payment_id, method):
     """Give the recruiter the plan they paid for. Safe to call more than once."""
     with transaction.atomic():
@@ -194,6 +207,7 @@ def _activate_plan(order_id, payment_id, method):
         commerce["last_payment_method"] = {"type": method_type, "label": label, "used_at": _today(now)}
         _save_transaction(commerce, order, "SUCCESS")
         _save_commerce(hr, commerce)
+        transaction.on_commit(lambda: _tell_super_admins_paid(hr, order, rupees))
         return order
 
 

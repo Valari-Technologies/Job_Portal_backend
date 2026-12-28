@@ -2181,6 +2181,7 @@ class JobReviewQueueSerializer(serializers.ModelSerializer):
     skills = serializers.SerializerMethodField()
     review_history = serializers.SerializerMethodField()
     latest_review = serializers.SerializerMethodField()
+    auto_published = serializers.SerializerMethodField()
 
     class Meta:
         model = Job
@@ -2214,6 +2215,7 @@ class JobReviewQueueSerializer(serializers.ModelSerializer):
             'screening_questions',
             'review_history',
             'latest_review',
+            'auto_published',
         )
 
     def get_employer(self, obj):
@@ -2280,6 +2282,12 @@ class JobReviewQueueSerializer(serializers.ModelSerializer):
     def get_review_history(self, obj):
         reviews = obj.reviews.order_by('-created_at', '-id')
         return JobReviewHistorySerializer(reviews, many=True).data
+
+    def get_auto_published(self, obj):
+        """Live without a Super Admin approval: a trusted employer's job."""
+        if obj.status != Job.Status.PUBLISHED:
+            return False
+        return not any(r.action == 'APPROVED' for r in obj.reviews.all())
 
     def get_latest_review(self, obj):
         latest = obj.reviews.order_by('-created_at', '-id').first()
@@ -2562,7 +2570,10 @@ class CandidateJobSerializer(serializers.ModelSerializer):
             return None
         request = self.context.get('request')
         from ..services.job_match import match_for
-        return match_for(obj, getattr(request, 'user', None), self.context.setdefault('match_state', {}))
+        return match_for(
+            obj, getattr(request, 'user', None), self.context.setdefault('match_state', {}),
+            self.context.get('resume_id'),
+        )
 
     def get_company_name(self, obj):
         return obj.hr.company_name if (obj.hr and obj.hr.company_name) else 'Employer'

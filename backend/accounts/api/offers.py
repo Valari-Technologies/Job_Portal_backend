@@ -281,6 +281,11 @@ class RecruiterOfferView(APIView):
                 message=f"{company} sent you a job offer. Open My Applications to accept or decline.",
                 reference_type='Application', reference_id=app.id,
             )
+            notify_super_admins_and_moderators(
+                notification_type='OFFER_SENT', title=f"Offer sent: {offer.designation}",
+                message=f"{company} sent a job offer to {_person(app.candidate.user)} for '{app.job.title}'.",
+                reference_type='Application', reference_id=app.id, hr_user=app.job.hr.user,
+            )
             transaction.on_commit(lambda: _email_offer(app, offer, request))
         return Response({"offer": offer_data(offer), "status": app.status}, status=status.HTTP_201_CREATED)
 

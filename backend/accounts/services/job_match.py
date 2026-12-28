@@ -14,27 +14,34 @@ SIMILAR_LIMIT = 6
 COMPANY_LIMIT = 5
 
 
-def match_for(job, user, state):
+def match_for(job, user, state, resume_id=None):
     """
-    The fit of the candidate's default resume to this job, or None when the
-    viewer is not a candidate. `state` lives for one request, so the resume is
+    The fit of a candidate's resume to this job, or None when the viewer is not
+    a candidate. It is the default resume unless `resume_id` names another of
+    the candidate's own resumes. `state` lives for one request, so the resume is
     chosen once and each job is scored once.
     """
     if 'profile' not in state:
         profile = getattr(user, 'candidate_profile', None) if user is not None and user.is_authenticated else None
         state['profile'] = profile
-        state['resume'] = default_resume(profile) if profile else None
+        resume = None
+        if profile and resume_id:
+            resume = profile.resumes.filter(pk=resume_id).first()   # only the candidate's own resumes
+        state['resume'] = resume or (default_resume(profile) if profile else None)
         state['scores'] = {}
     profile = state['profile']
     if profile is None:
         return None
     if job.pk not in state['scores']:
         fit = resume_fit(job, profile, state['resume'])
+        resume = state['resume']
         state['scores'][job.pk] = {
             'score': fit['score'],
             'status': fit['status'],
             'matched_skills': fit['matched_skills'],
             'missing_skills': fit['missing_skills'],
+            'resume_id': resume.pk if resume else None,
+            'resume_name': (resume.file_name if resume else None),
         }
     return state['scores'][job.pk]
 

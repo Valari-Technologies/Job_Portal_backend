@@ -1573,6 +1573,8 @@ class InterviewSlot(models.Model):
     notes = models.TextField(blank=True, default="")
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.OPEN)
     created_at = models.DateTimeField(auto_now_add=True)
+    # When the candidate was last reminded to pick one of the offered times.
+    reminded_at = models.DateTimeField(blank=True, null=True)
 
     class Meta:
         db_table = "interview_slots"

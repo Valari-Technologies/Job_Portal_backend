@@ -127,6 +127,8 @@ def send_due_reminders(now=None):
 def _run_in_background():
     try:
         send_due_reminders()
+        from ..api.engagement import send_slot_reminders
+        send_slot_reminders()
         from ..api.offers import expire_overdue_offers
         expire_overdue_offers()
         from .job_alerts import send_job_alerts

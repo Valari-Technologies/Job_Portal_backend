@@ -2,10 +2,11 @@
 Recruiter and candidate working on the same application: chat, one message to
 many applicants, interview slots the candidate picks from, and job templates.
 """
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from django.db import transaction
+from django.utils import timezone
 from django.utils.html import escape
 from rest_framework import permissions, status
 from rest_framework.response import Response
@@ -270,6 +271,94 @@ def _email_slots(app, slots, request):
         print(f"[SLOT EMAIL ERROR] application {app.id}: {error}")
 
 
+SLOT_REMINDER_AFTER = timedelta(days=3)
+SLOT_REMINDER_GAP = timedelta(hours=24)
+
+
+def _waiting_data(app):
+    """The slots still waiting for the candidate, when they were sent and when the last reminder went."""
+    slots = open_slots(app)
+    return {
+        "slots": [_slot_data(s) for s in slots],
+        "offered_at": min((s.created_at for s in slots), default=None),
+        "reminded_at": max((s.reminded_at for s in slots if s.reminded_at), default=None),
+    }
+
+
+def remind_about_slots(app, request=None):
+    """Reminds the candidate to pick a time. Returns how many open times they still have to choose from."""
+    slots = open_slots(app)
+    if not slots:
+        return 0
+    InterviewSlot.objects.filter(pk__in=[s.pk for s in slots]).update(reminded_at=timezone.now())
+    name = _person(app.candidate.user)
+    company, title = _company(app), app.job.title
+    Notification.objects.create(
+        user=app.candidate.user,
+        notification_type='INTERVIEW_SLOTS_REMINDER',
+        title=f"Reminder: choose your interview time for {title}",
+        message=f"{company} is waiting for you to pick an interview time. Open My Applications to choose one.",
+        reference_type='Application',
+        reference_id=app.id,
+    )
+    url = f"{_resolve_frontend_origin(request)}/candidate/applications"
+    times = [f"{s.scheduled_date:%d %b %Y}, {s.scheduled_time:%I:%M %p}" for s in slots]
+    plain = (
+        f"Hello {name},\n\n{company} is still waiting for you to pick an interview time for {title}:\n\n"
+        + "\n".join(f"- {t}" for t in times) + f"\n\nChoose your slot: {url}\n\nBest regards,\nTN Jobz\n"
+    )
+    html = _render_black_bold_html(
+        heading="Reminder: choose your interview time",
+        body_paragraphs_html=[
+            f"Hello <strong>{escape(name)}</strong>,",
+            f"<strong>{escape(company)}</strong> is still waiting for you to pick an interview time for "
+            f"<strong>{escape(title)}</strong>.",
+        ],
+        details_rows=[(f"Option {i}", t) for i, t in enumerate(times, 1)],
+        cta_label="Choose Your Slot",
+        cta_url=url,
+    )
+    hr_email = (app.job.hr.company_email or app.job.hr.user.email or '').strip()
+    _sent, error = send_platform_email(
+        app.candidate.user.email, f"Reminder: choose your interview time for {title}",
+        plain, html_message=html, reply_to=hr_email or None,
+    )
+    if error:
+        print(f"[SLOT REMINDER EMAIL ERROR] application {app.id}: {error}")
+    return len(slots)
+
+
+def send_slot_reminders(now=None):
+    """Reminds every candidate who has not picked a time 3 days after the times were offered (once)."""
+    now = now or timezone.now()
+    ids = InterviewSlot.objects.filter(
+        status=InterviewSlot.Status.OPEN, reminded_at__isnull=True,
+        created_at__lte=now - SLOT_REMINDER_AFTER,
+    ).values_list('application_id', flat=True).distinct()
+    sent = 0
+    for app in _with_people(Application.objects.filter(id__in=list(ids))):
+        if remind_about_slots(app):
+            sent += 1
+    return sent
+
+
+class RecruiterInterviewSlotsRemindView(APIView):
+    permission_classes = (permissions.IsAuthenticated, IsHRRole | IsSuperAdminRole)
+
+    def post(self, request, pk):
+        app = _with_people(_recruiter_applications(request.user).filter(pk=pk)).first()
+        if app is None:
+            return _bad("Application not found.", status.HTTP_404_NOT_FOUND)
+        waiting = _waiting_data(app)
+        if not waiting["slots"]:
+            return _bad("There are no offered times waiting for this candidate.")
+        last = waiting["reminded_at"]
+        if last and timezone.now() - last < SLOT_REMINDER_GAP:
+            return _bad("The candidate was reminded in the last 24 hours. Please wait before sending another reminder.")
+        remind_about_slots(app, request)
+        return Response(_waiting_data(app))
+
+
 class RecruiterInterviewSlotsView(APIView):
     permission_classes = (permissions.IsAuthenticated, IsHRRole | IsSuperAdminRole)
 
@@ -280,7 +369,7 @@ class RecruiterInterviewSlotsView(APIView):
         app = self._app(request, pk)
         if app is None:
             return _bad("Application not found.", status.HTTP_404_NOT_FOUND)
-        return Response({"slots": [_slot_data(s) for s in open_slots(app)]})
+        return Response(_waiting_data(app))
 
     def post(self, request, pk):
         app = self._app(request, pk)
@@ -340,7 +429,7 @@ class RecruiterInterviewSlotsView(APIView):
                 reference_id=app.id,
             )
             transaction.on_commit(lambda: _email_slots(app, slots, request))
-        return Response({"slots": [_slot_data(s) for s in slots]}, status=status.HTTP_201_CREATED)
+        return Response(_waiting_data(app), status=status.HTTP_201_CREATED)
 
     def delete(self, request, pk):
         app = self._app(request, pk)

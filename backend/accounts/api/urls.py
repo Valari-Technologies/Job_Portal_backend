@@ -107,7 +107,7 @@ from .two_factor import (
 
 from .engagement import (
     RecruiterThreadView, CandidateThreadView, RecruiterUnreadMessagesView, RecruiterBulkMessageView,
-    RecruiterInterviewSlotsView, CandidateEngagementView, CandidateBookSlotView,
+    RecruiterInterviewSlotsView, RecruiterInterviewSlotsRemindView, CandidateEngagementView, CandidateBookSlotView,
     JobTemplateListView, JobTemplateDetailView,
 )
 from .resume_score import CandidateResumeScoreView
@@ -464,6 +464,7 @@ urlpatterns = [
     path('recruiter/analytics/', RecruiterAnalyticsView.as_view(), name='recruiter_analytics'),
     path('recruiter/applications/<int:pk>/messages/', RecruiterThreadView.as_view(), name='recruiter_thread'),
     path('recruiter/applications/<int:pk>/slots/', RecruiterInterviewSlotsView.as_view(), name='recruiter_slots'),
+    path('recruiter/applications/<int:pk>/slots/remind/', RecruiterInterviewSlotsRemindView.as_view(), name='recruiter_slots_remind'),
     path('recruiter/applications/bulk-message/', RecruiterBulkMessageView.as_view(), name='recruiter_bulk_message'),
     path('recruiter/messages/unread/', RecruiterUnreadMessagesView.as_view(), name='recruiter_unread_messages'),
     path('recruiter/candidate-search/', CandidateSearchView.as_view(), name='candidate_search'),

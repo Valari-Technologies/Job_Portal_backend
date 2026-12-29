@@ -32,6 +32,11 @@ def _picks(items):
 def get_interests(user):
     """The candidate's saved choices, or None when there are none."""
     profile = getattr(user, 'candidate_profile', None) if user and user.is_authenticated else None
+    return interests_of(profile)
+
+
+def interests_of(profile):
+    """The same, read straight from a candidate profile."""
     onboarding = (getattr(profile, 'extra_data', None) or {}).get('onboarding')
     if not isinstance(onboarding, dict):
         return None

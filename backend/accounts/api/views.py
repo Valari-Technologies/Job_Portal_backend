@@ -17,6 +17,7 @@ from ..models import (
     Department, JobLocation, JobSkill, JobEmploymentType, EmploymentType
 )
 from ..services.audit_service import log_audit_event
+from ..services.job_interest import annotate_interest, get_interests
 from ..services.profile_completion import calculate_candidate_profile_completion
 from ..services.resume_score import resume_fit
 from ..services.screening import clean_questions, evaluate_answers, public_questions, screening_summary
@@ -555,6 +556,12 @@ class ChangePasswordView(APIView):
 
         if user.check_password(new_password):
             return Response({"detail": "New password cannot be the same as your current password."}, status=status.HTTP_400_BAD_REQUEST)
+
+        # The same strength rules as sign up and password reset.
+        try:
+            validate_password(new_password, user)
+        except DjangoValidationError as exc:
+            return Response({"detail": " ".join(exc.messages)}, status=status.HTTP_400_BAD_REQUEST)
 
         user.set_password(new_password)
         user.save()
@@ -3942,6 +3949,17 @@ class CandidateJobListView(generics.ListAPIView):
                     rec_order=models.Case(*ordering_cases, default=999, output_field=models.IntegerField())
                 ).order_by('-plan_rank', 'rec_order', '-published_at')
 
+        # What the candidate picked at onboarding comes first (specialization, then industry,
+        # then everything else). Premium plans still lead inside each group.
+        if self.request.query_params.get('tab', 'for-you') == 'for-you':
+            interests = get_interests(user)
+            if interests:
+                queryset = annotate_interest(queryset, interests)
+                order = ['-interest_rank', '-plan_rank']
+                if 'rec_order' in queryset.query.annotations:
+                    order.append('rec_order')
+                queryset = queryset.order_by(*order, '-published_at', '-created_at')
+
         # Filter search query
         search_query = self.request.query_params.get('search', '').strip()
         if search_query:
@@ -4019,7 +4037,11 @@ class CandidateJobListView(generics.ListAPIView):
 
     def get_serializer_context(self):
         # Ask for the resume match, one resume read for the whole page.
-        return {**super().get_serializer_context(), 'with_match': True}
+        return {
+            **super().get_serializer_context(),
+            'with_match': True,
+            'interests': get_interests(self.request.user),
+        }
 
     def list(self, request, *args, **kwargs):
         response = super().list(request, *args, **kwargs)
@@ -4577,16 +4599,23 @@ class CandidateDashboardView(APIView):
             id__in=applied_job_ids
         ).select_related('hr', 'category', 'work_mode').prefetch_related(
             'job_locations', 'job_locations__location', 'job_skills', 'job_skills__skill'
-        ).annotate(plan_rank=plan_rank_expression()).order_by('-plan_rank', '-published_at')[:40]
+        ).annotate(plan_rank=plan_rank_expression())
+        interests = get_interests(request.user)
+        if interests:
+            # The candidate's own specializations and industry come first.
+            recommended_jobs_qs = annotate_interest(recommended_jobs_qs, interests).order_by('-interest_rank', '-plan_rank', '-published_at')
+        else:
+            recommended_jobs_qs = recommended_jobs_qs.order_by('-plan_rank', '-published_at')
+        recommended_jobs_qs = recommended_jobs_qs[:40]
 
         # Premium jobs first, then Professional, then Basic. Inside each plan the best fits for this
         # candidate's resume come first; a job that cannot be scored (no resume, or no skills listed)
         # keeps its place by date.
         from ..services.job_match import match_for
-        match_context = {'request': request, 'with_match': True, 'match_state': {}}
+        match_context = {'request': request, 'with_match': True, 'match_state': {}, 'interests': interests}
         recent_jobs = list(recommended_jobs_qs)
         score_of = lambda job: (match_for(job, request.user, match_context['match_state']) or {}).get('score')
-        recent_jobs.sort(key=lambda job: (-plan_rank(job.plan_id), -(score_of(job) if score_of(job) is not None else -1)))
+        recent_jobs.sort(key=lambda job: (-getattr(job, 'interest_rank', 0), -plan_rank(job.plan_id), -(score_of(job) if score_of(job) is not None else -1)))
         recommended_jobs = CandidateJobSerializer(recent_jobs[:6], many=True, context=match_context).data
 
         # Unread notifications

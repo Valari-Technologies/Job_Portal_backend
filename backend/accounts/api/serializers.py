@@ -2495,6 +2495,7 @@ class CandidateJobSerializer(serializers.ModelSerializer):
     is_applied = serializers.SerializerMethodField()
     is_expired = serializers.SerializerMethodField()
     match = serializers.SerializerMethodField()
+    interest_match = serializers.SerializerMethodField()
     openings = serializers.SerializerMethodField()
     benefits = serializers.SerializerMethodField()
 
@@ -2537,6 +2538,7 @@ class CandidateJobSerializer(serializers.ModelSerializer):
             'is_applied',
             'is_expired',
             'match',
+            'interest_match',
             'published_at',
             'created_at',
         )
@@ -2563,6 +2565,14 @@ class CandidateJobSerializer(serializers.ModelSerializer):
             data['salary_max'] = None
             data['salary_period'] = None
         return data
+
+    def get_interest_match(self, obj):
+        """'specialization' or 'industry' when the job fits what the candidate picked at onboarding."""
+        interests = self.context.get('interests')
+        if not interests:
+            return None
+        from ..services.job_interest import interest_match
+        return interest_match(obj, interests)
 
     def get_match(self, obj):
         """How the viewer's resume fits this job. Only when the view asks for it (with_match)."""

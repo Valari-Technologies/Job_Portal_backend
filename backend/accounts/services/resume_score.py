@@ -146,8 +146,16 @@ def resume_fit(job, profile, resume=None):
     }
 
 
-def ats_report(text):
-    """A score out of 100 for how complete and clear a resume is, with what would raise it."""
+def _graded(maximum, value):
+    """Whole points between 0 and the maximum."""
+    return int(round(max(0, min(maximum, value))))
+
+
+def ats_report(text, profile_skills=None):
+    """
+    A score out of 100 for how complete, clear and readable a resume is, with what would raise it.
+    Most checks give part of their points, so resumes that are good in different ways score differently.
+    """
     lowered = text.lower()
     lines = [line.strip() for line in lowered.splitlines() if line.strip()]
     words = len(re.findall(r'\S+', text))
@@ -158,29 +166,66 @@ def ats_report(text):
     checks = []
 
     def check(label, points, earned, tip):
+        earned = _graded(points, earned)
         checks.append({'label': label, 'points': earned, 'max': points, 'tip': '' if earned == points else tip})
 
-    check('Email address', 5, 5 if re.search(r'[\w.+-]+@[\w-]+\.\w+', text) else 0, 'Add your email address.')
-    check('Phone number', 5, 5 if re.search(r'(\+?\d[\s()-]?){10,}', text) else 0, 'Add your phone number.')
-    check('LinkedIn, GitHub or portfolio', 5, 5 if re.search(r'linkedin|github|portfolio|behance', lowered) else 0,
+    # Contact details (10)
+    check('Email address', 4, 4 if re.search(r'[\w.+-]+@[\w-]+\.\w+', text) else 0, 'Add your email address.')
+    check('Phone number', 3, 3 if re.search(r'(\+?\d[\s()-]?){10,}', text) else 0, 'Add your phone number.')
+    check('LinkedIn, GitHub or portfolio', 3, 3 if re.search(r'linkedin|github|portfolio|behance', lowered) else 0,
           'Add a LinkedIn, GitHub or portfolio link.')
-    check('Summary', 10, 10 if heading('summary', 'objective', 'about me', 'profile') else 0,
+    # Sections (34)
+    check('Summary', 8, 8 if heading('summary', 'objective', 'about me', 'profile') else 0,
           'Add a short summary at the top.')
-    check('Education', 10, 10 if heading('education', 'academic', 'qualification') else 0,
+    check('Education', 8, 8 if heading('education', 'academic', 'qualification') else 0,
           'Add an Education section.')
-    check('Skills section', 10, 10 if heading('skill', 'technologies', 'competenc') else 0,
+    check('Skills section', 8, 8 if heading('skill', 'technologies', 'competenc') else 0,
           'Add a Skills section.')
-    check('Experience or projects', 15, 15 if heading('experience', 'project', 'internship', 'employment') else 0,
+    check('Experience or projects', 10, 10 if heading('experience', 'project', 'internship', 'employment') else 0,
           'Add your work experience or projects.')
+    # Layout a screening system can follow (16)
+    dates = len(set(re.findall(r'(?:19|20)\d{2}', lowered))) + (1 if re.search(r'\bpresent\b|\bcurrent\b', lowered) else 0)
+    check('Dates', 8, dates * 2, 'Show the years for each job, project and course.')
+    bullets = sum(1 for line in text.splitlines() if re.match(r'\s*[•●▪■◦·\-–*➢➤>]\s*\S', line))
+    check('Bullet points', 8, bullets, 'Write your achievements as short bullet points.')
+    # What the resume says (30)
     # Numbers that describe results: percentages, or counts of something.
     results = len(re.findall(
         r'\d+(?:\.\d+)?\s*%|\b\d+\+|\b\d{1,6}\s+(?:users|customers|clients|projects|members|orders|requests|pages|apis|hours|days)\b',
         lowered))
-    check('Measurable results', 15, min(15, results * 5),
-          'Show results in numbers, such as "cut page load time by 30%".')
+    check('Measurable results', 12, results * 3, 'Show results in numbers, such as "cut page load time by 30%".')
     verbs = sum(bool(re.search(rf'\b{verb}\b', lowered)) for verb in ACTION_VERBS)
-    check('Action words', 10, min(10, verbs * 2), 'Start points with words like Built, Designed or Improved.')
-    check('Length', 15, 15 if 250 <= words <= 900 else 8 if 150 <= words <= 1200 else 0,
-          'Aim for 250 to 900 words.')
+    check('Action words', 10, verbs * 1.5, 'Start points with words like Built, Designed or Improved.')
+    if words < 250:
+        length = 10 * words / 250
+    elif words > 900:
+        length = 10 - (words - 900) / 60
+    else:
+        length = 10
+    check('Length', 10, length, 'Aim for 250 to 900 words.')
+    # The candidate's own profile skills should appear in the resume (8).
+    own = [name for name in (profile_skills or []) if name]
+    if own:
+        found = sum(mentions(text, name) for name in own)
+        check('Your skills are named', 8, 8 * found / len(own), 'Name the skills from your profile in your resume.')
+    else:
+        check('Your skills are named', 8, 4, 'Add your skills to your profile so we can check them against your resume.')
 
     return {'score': sum(c['points'] for c in checks), 'checks': checks, 'words': words}
+
+
+def role_fit(text, role):
+    """How many of the words in a typed role (for example "Python Developer") the resume uses."""
+    words = []
+    for word in re.findall(r'[a-z0-9+#.]+', str(role or '').lower()):
+        if len(word) > 2 and word not in TITLE_NOISE and word not in words:
+            words.append(word)
+    if not words:
+        return None
+    lowered = text.lower()
+    found = [w for w in words if re.search(r'(?<![a-z0-9])' + re.escape(w), lowered)]
+    return {
+        'score': round(100 * len(found) / len(words)),
+        'matched_skills': found,
+        'missing_skills': [w for w in words if w not in found],
+    }

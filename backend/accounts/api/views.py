@@ -87,6 +87,8 @@ class CandidateRegisterView(generics.CreateAPIView):
     queryset = User.objects.all()
     serializer_class = CandidateRegisterSerializer
     permission_classes = (permissions.AllowAny,)
+    throttle_classes = (ScopedRateThrottle,)
+    throttle_scope = 'register'
 
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
@@ -502,6 +504,9 @@ class CustomTokenObtainPairView(TokenObtainPairView):
     API endpoint for obtaining JWT tokens with custom user payload.
     """
     serializer_class = CustomTokenObtainPairSerializer
+    # Slows down scripts that try many emails from one address.
+    throttle_classes = (ScopedRateThrottle,)
+    throttle_scope = 'login'
 
 
 class LogoutOtherDevicesView(APIView):

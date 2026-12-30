@@ -134,7 +134,7 @@ def resolve_user_photo(user, request=None):
     return None
 
 
-from ..services import two_factor
+from ..services import two_factor, login_guard
 
 class UserSerializer(serializers.ModelSerializer):
     class Meta:
@@ -1052,8 +1052,8 @@ class SessionTokenRefreshSerializer(TokenRefreshSerializer):
 class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
     username_field = 'email'
     
-    email = serializers.EmailField(write_only=True)
-    password = serializers.CharField(write_only=True, style={'input_type': 'password'})
+    email = serializers.EmailField(write_only=True, max_length=254)
+    password = serializers.CharField(write_only=True, max_length=128, style={'input_type': 'password'})
     expected_role = serializers.CharField(write_only=True, required=False, allow_blank=True)
     role = serializers.CharField(write_only=True, required=False, allow_blank=True)
 
@@ -1083,30 +1083,35 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
         except DjangoValidationError:
             raise serializers.ValidationError({"email": "Enter a valid email address."})
 
-        # Check if user exists and active status
-        try:
-            user = User.objects.get(email__iexact=email)
-            if not user.is_active or user.status != User.Status.ACTIVE:
-                log_audit_event(
-                    actor=user,
-                    actor_email=email,
-                    action='LOGIN_FAILED',
-                    target_type='User',
-                    target_id=user.id,
-                    target_repr=email,
-                    outcome='FAILED',
-                    description=f"Failed login attempt for {email}: Account is inactive or suspended",
-                    request=self.context.get('request')
-                )
-                raise serializers.ValidationError({"detail": "User account is inactive or suspended."})
-        except User.DoesNotExist:
-            pass
+        # Too many wrong attempts in a row: lock the account for a while, even for the right password.
+        wait = login_guard.minutes_locked(email)
+        if wait:
+            raise serializers.ValidationError({
+                "detail": f"Too many failed sign-in attempts. Please try again in {wait} minute{'s' if wait != 1 else ''}, or reset your password.",
+                "code": "LOGIN_LOCKED",
+            })
+
+        request = self.context.get('request')
+
+        def fail_inactive(user):
+            log_audit_event(
+                actor=user, actor_email=email, action='LOGIN_FAILED', target_type='User',
+                target_id=user.id, target_repr=email, outcome='FAILED',
+                description=f"Failed login attempt for {email}: Account is inactive or suspended",
+                request=request,
+            )
+            raise serializers.ValidationError({"detail": "User account is inactive or suspended."})
 
         # Authenticate user
         from django.contrib.auth import authenticate
         self.user = authenticate(username=email, password=password)
-        
+
         if not self.user:
+            # Only someone who knows the password is told the account is suspended, so the
+            # form cannot be used to find out which emails are registered.
+            known = User.objects.filter(email__iexact=email).first()
+            if known and known.check_password(password) and (not known.is_active or known.status != User.Status.ACTIVE):
+                fail_inactive(known)
             log_audit_event(
                 actor=None,
                 actor_email=email,
@@ -1115,9 +1120,12 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
                 target_repr=email,
                 outcome='FAILED',
                 description=f"Failed login attempt for {email}: Invalid credentials",
-                request=self.context.get('request')
+                request=request
             )
             raise serializers.ValidationError({"detail": "Invalid email or password."})
+
+        if not self.user.is_active or self.user.status != User.Status.ACTIVE:
+            fail_inactive(self.user)
 
         # Check expected role if provided
         expected_role = (

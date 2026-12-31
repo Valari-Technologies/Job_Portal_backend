@@ -9,6 +9,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from ..models import Application, ApplicationNote
+from ..services.application_rules import RECRUITER_MOVES
 from ..services.applications_export import build_applications_workbook
 from .email_utils import send_application_lifecycle_email
 from .permissions import IsSuperAdminRole, IsHRRole
@@ -17,11 +18,14 @@ from .views import _change_application_status, _recruiter_applications, applicat
 MAX_NOTE_LENGTH = 2000
 MAX_BULK = 100
 
-# Bulk action -> the statuses it may be applied to. Anything else is skipped, so
-# a bulk click cannot undo a selection or pull back a scheduled interview.
+# Bulk action -> the statuses it may be applied to, taken from the same rules the board and
+# the single-application change use. Anything else is skipped, so a bulk click cannot undo a
+# selection or pull back a scheduled interview. Selecting and scheduling interviews need
+# their own steps, so they are not bulk actions.
+BULK_TARGETS = ('UNDER_REVIEW', 'SHORTLISTED', 'REJECTED')
 BULK_ALLOWED_FROM = {
-    'SHORTLISTED': {'APPLIED', 'UNDER_REVIEW', 'REJECTED'},
-    'REJECTED': {'APPLIED', 'UNDER_REVIEW', 'SHORTLISTED', 'INTERVIEW'},
+    target: {current for current, moves in RECRUITER_MOVES.items() if target in moves}
+    for target in BULK_TARGETS
 }
 
 
@@ -76,13 +80,13 @@ def _send_status_emails(apps, new_status, request):
 
 
 class RecruiterApplicationBulkStatusView(APIView):
-    """Shortlist or reject several applicants at once."""
+    """Move several applicants to Under Review, Shortlisted or Rejected at once."""
     permission_classes = (permissions.IsAuthenticated, IsHRRole | IsSuperAdminRole)
 
     def post(self, request):
         new_status = request.data.get('status')
         if new_status not in BULK_ALLOWED_FROM:
-            return Response({"detail": "Status must be SHORTLISTED or REJECTED."}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({"detail": "Status must be UNDER_REVIEW, SHORTLISTED or REJECTED."}, status=status.HTTP_400_BAD_REQUEST)
 
         raw_ids = request.data.get('ids')
         ids = _ids(raw_ids) if isinstance(raw_ids, list) else []

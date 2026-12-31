@@ -12,11 +12,12 @@ from rest_framework import permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from ..models import Department, EmploymentType, Job, JobCategory, WorkMode
+from ..models import Department, EmploymentType, Job, WorkMode
 from ..services.audit_service import log_audit_event
 from ..services.job_closed import inform_waiting_applicants, waiting_applications
 from ..services.screening import clean_questions
 from .permissions import IsHRRole
+from ..services.catalog import CatalogError, clean_skill_list, resolve_job_category
 from .views import (
     employer_can_publish_instantly, latest_rejection_reason,
     _set_job_employment_type, _set_job_location, _set_job_skills,
@@ -144,7 +145,11 @@ def _apply_form(job, data):
     job.title = text('title')
     job.description = text('description')
     job.department = _by_name(Department, text('department'))
-    job.category = _by_name(JobCategory, text('category'), is_active=True)
+    try:
+        clean_skill_list(data.get('skills'))
+        job.category = resolve_job_category(data.get('industry'), text('category'))
+    except CatalogError as exc:
+        return str(exc)
     job.work_mode = _by_name(WorkMode, text('workMode'), is_active=True)
     job.employment_type = text('employmentType') or None
     job.experience_min, job.experience_max = experience

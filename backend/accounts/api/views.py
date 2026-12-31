@@ -17,6 +17,10 @@ from ..models import (
     Department, JobLocation, JobSkill, JobEmploymentType, EmploymentType
 )
 from ..services.audit_service import log_audit_event
+from ..services.catalog import (
+    CatalogError, candidate_skill_names, clean_skill_list, find_or_create_skill, merge_skills,
+    resolve_job_category, save_candidate_skills,
+)
 from ..services.job_interest import annotate_interest, get_interests
 from ..services.profile_completion import calculate_candidate_profile_completion
 from ..services.resume_score import resume_fit
@@ -38,7 +42,7 @@ from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 from rest_framework_simplejwt.views import TokenObtainPairView
 from django.contrib.auth import get_user_model
-from django.db.models import Q
+from django.db.models import Count, Q
 
 from .employer_deletion import approve_waiting_request, report_admin_status_change, soft_delete_employer
 from .permissions import is_plain_admin, IsSuperAdminRole, IsAdminRole, IsHRRole, IsCandidateRole
@@ -1912,6 +1916,21 @@ class EmployerVerificationQueueView(generics.ListAPIView):
         return queryset
 
 
+class EmployerVerificationActivityView(APIView):
+    """
+    For the red "new" dots on the verification tabs: when anything in each tab last changed.
+    The page compares these times with when the admin last opened each tab.
+    """
+    permission_classes = (permissions.IsAuthenticated, IsSuperAdminRole)
+
+    def get(self, request):
+        base = HRProfile.objects.exclude(user__status=User.Status.DELETED)
+        result = {'ALL': base.aggregate(t=models.Max('updated_at'))['t']}
+        for key in ('PENDING', 'APPROVED', 'REJECTED', 'SUSPENDED'):
+            result[key] = base.filter(verification_status=key).aggregate(t=models.Max('updated_at'))['t']
+        return Response({k: v.isoformat() if v else None for k, v in result.items()})
+
+
 class EmployerVerificationDecisionView(APIView):
     """
     Endpoint for the Super Admin to approve, reject, or suspend an employer verification.
@@ -2227,6 +2246,29 @@ def latest_rejection_reason(job):
         if review.action == 'REJECTED':
             return review.reason or review.notes or ''
     return ''
+
+
+class JobReviewActivityView(APIView):
+    """
+    For the red "new" dots on the job review tabs: when anything in each tab last changed.
+    """
+    permission_classes = (permissions.IsAuthenticated, IsSuperAdminRole)
+
+    def get(self, request):
+        today = timezone.now().date()
+        Job.objects.filter(
+            status=Job.Status.PUBLISHED, application_deadline__isnull=False, application_deadline__lt=today
+        ).update(status=Job.Status.EXPIRED)
+        newest = lambda qs: qs.aggregate(t=models.Max('updated_at'))['t']
+        jobs = Job.objects.all()
+        result = {
+            'ALL': newest(jobs),
+            'PENDING_REVIEW': newest(jobs.filter(status=Job.Status.PENDING_REVIEW)),
+            'PUBLISHED': newest(jobs.filter(status=Job.Status.PUBLISHED)),
+            'REJECTED': newest(jobs.filter(status=Job.Status.REJECTED)),
+            'CLOSED_EXPIRED': newest(jobs.filter(status__in=[Job.Status.CLOSED, Job.Status.EXPIRED])),
+        }
+        return Response({k: v.isoformat() if v else None for k, v in result.items()})
 
 
 class JobReviewDecisionView(APIView):
@@ -2591,7 +2633,17 @@ class SkillAdminListView(generics.ListCreateAPIView):
     pagination_class = StandardResultsSetPagination
 
     def get_queryset(self):
-        queryset = Skill.objects.select_related('category').order_by('name', 'id')
+        queryset = Skill.objects.select_related('category')
+
+        sort = self.request.query_params.get('sort', '').strip().lower()
+        if sort == 'recent':
+            queryset = queryset.order_by('-created_at', '-id')
+        elif sort == 'used':
+            queryset = queryset.annotate(
+                used=Count('job_skills', distinct=True) + Count('candidate_skills', distinct=True)
+            ).order_by('-used', 'name', 'id')
+        else:
+            queryset = queryset.order_by('name', 'id')
 
         search = self.request.query_params.get('search', '').strip()
         if search:
@@ -2672,6 +2724,37 @@ class SkillAdminDetailView(generics.RetrieveUpdateDestroyAPIView):
             request=request
         )
         return super().destroy(request, *args, **kwargs)
+
+
+class SkillMergeView(APIView):
+    """
+    Super Admin: fold a duplicate or misspelt skill into the right one.
+    Every job and candidate profile that used it moves to the skill it is merged into.
+    """
+    permission_classes = (permissions.IsAuthenticated, IsSuperAdminRole)
+
+    def post(self, request, pk):
+        try:
+            source = Skill.objects.get(pk=pk)
+            target = Skill.objects.get(pk=request.data.get('target_id'))
+        except (Skill.DoesNotExist, ValueError, TypeError):
+            return Response({"detail": "Skill not found."}, status=status.HTTP_404_NOT_FOUND)
+        source_name = source.name
+        try:
+            merge_skills(source, target)
+        except CatalogError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        log_audit_event(
+            actor=request.user,
+            action='SKILL_UPDATE',
+            target_type='Skill',
+            target_id=target.id,
+            target_repr=target.name,
+            outcome='SUCCESS',
+            description=f"Super Admin merged skill '{source_name}' into '{target.name}'",
+            request=request
+        )
+        return Response({"message": f"'{source_name}' was merged into '{target.name}'.", "id": target.id})
 
 
 class SkillStatusUpdateView(APIView):
@@ -3368,10 +3451,7 @@ class CandidateProfileDetailView(APIView):
         full_name = candidate_profile.full_name or f"{user.first_name} {user.last_name}".strip() or user.username
         avatar_url = resolve_user_photo(user, request)
 
-        # Actual skills for this candidate from DB or extra_data
-        db_skill_names = [cs.skill.name for cs in candidate_profile.candidate_skills.all() if hasattr(cs, 'skill') and cs.skill]
-        programming_languages = extra_data.get('programmingLanguages') or [s for s in db_skill_names if s in ['Python', 'JavaScript', 'TypeScript', 'SQL', 'C++', 'Java', 'HTML/CSS', 'Go', 'PHP']] or []
-        technologies = extra_data.get('technologies') or [s for s in db_skill_names if s not in programming_languages] or []
+        skill_names = candidate_skill_names(candidate_profile)
 
         # Format experiences strictly from DB or extra_data
         formatted_experiences = []
@@ -3446,7 +3526,7 @@ class CandidateProfileDetailView(APIView):
             missing_sections.append({"id": "headline", "label": "Add Professional Headline", "sectionKey": "personal"})
         if len(formatted_experiences) == 0:
             missing_sections.append({"id": "experience", "label": "Add Work Experience", "sectionKey": "experience"})
-        if len(programming_languages) == 0 and len(technologies) == 0:
+        if not skill_names:
             missing_sections.append({"id": "skills", "label": "Add Skills & Tech Stack", "sectionKey": "skills"})
         if len(formatted_education) == 0:
             missing_sections.append({"id": "education", "label": "Add Education", "sectionKey": "education"})
@@ -3479,8 +3559,7 @@ class CandidateProfileDetailView(APIView):
             "avatarUrl": avatar_url,
             "completionPercentage": completion_percentage,
             "is_premium": False,
-            "programmingLanguages": programming_languages,
-            "technologies": technologies,
+            "skillNames": skill_names,
             "experiences": formatted_experiences,
             "education": formatted_education,
             "certifications": certifications,
@@ -3521,6 +3600,11 @@ class CandidateProfileDetailView(APIView):
                     {"detail": "Enter a valid 10-digit mobile number, for example 9876543210 or +91 9876543210."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
+        if 'skills' in data:
+            try:
+                clean_skill_list(data.get('skills'))
+            except CatalogError as exc:
+                return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         links = data.get('links') if isinstance(data.get('links'), dict) else {}
         for key, label in (('github', 'GitHub'), ('linkedin', 'LinkedIn'), ('portfolio', 'portfolio')):
             address = str(links.get(key) or '').strip()
@@ -3623,31 +3707,9 @@ class CandidateProfileDetailView(APIView):
                     })
             extra_data['education'] = saved_edus
 
-        # Update skills in DB (CandidateSkill relational table) & extra_data
-        updated_skills = False
-        if 'programmingLanguages' in data:
-            extra_data['programmingLanguages'] = data['programmingLanguages']
-            updated_skills = True
-        if 'technologies' in data:
-            extra_data['technologies'] = data['technologies']
-            updated_skills = True
-
-        if updated_skills:
-            langs = extra_data.get('programmingLanguages') or []
-            techs = extra_data.get('technologies') or []
-            all_skills = list(set([str(s).strip() for s in (langs + techs) if str(s).strip()]))
-            # Remove skills no longer present
-            CandidateSkill.objects.filter(candidate=candidate_profile).exclude(skill__name__in=all_skills).delete()
-            # Add or get current skills
-            for s_name in all_skills:
-                skill_obj = Skill.objects.filter(name__iexact=s_name).first()
-                if not skill_obj:
-                    skill_obj = Skill.objects.create(name=s_name, is_active=False)
-                CandidateSkill.objects.get_or_create(
-                    candidate=candidate_profile,
-                    skill=skill_obj,
-                    defaults={'proficiency_level': CandidateSkill.Proficiency.INTERMEDIATE}
-                )
+        # One list of skills. Catalog skills are linked; ones the candidate typed stay on the profile.
+        if 'skills' in data:
+            save_candidate_skills(candidate_profile, extra_data, data.get('skills'))
 
         # Update certifications in extra_data
         if 'certifications' in data:
@@ -4757,11 +4819,7 @@ class RecruiterApplicationListView(APIView):
                         resume_url = resume_file_url(def_res, request)
 
             # Skills - strictly live skills from DB or candidate extra_data
-            skill_names = [cs.skill.name for cs in c_profile.candidate_skills.all() if hasattr(cs, 'skill') and cs.skill] if c_profile else []
-            if c_profile and not skill_names:
-                c_extra = c_profile.extra_data or {}
-                extra_skills = (c_extra.get('programmingLanguages') or []) + (c_extra.get('technologies') or [])
-                skill_names = [s for s in extra_skills if s]
+            skill_names = candidate_skill_names(c_profile) if c_profile else []
 
             # Experiences - strictly live DB experiences or candidate extra_data
             experiences = []
@@ -5516,18 +5574,11 @@ def _set_job_location(job, data):
 
 def _set_job_skills(job, skills_input):
     """
-    A skill new to the catalog is created inactive: it attaches to this job
-    without becoming an active master-catalog skill.
+    A skill new to the catalog is saved (active) so the next employer can pick it,
+    under the job's category. The same name written differently is one skill.
     """
-    if not isinstance(skills_input, list):
-        return
-    for sk_item in skills_input:
-        sk_name = str(sk_item).strip()
-        if not sk_name:
-            continue
-        sk_obj = Skill.objects.filter(name__iexact=sk_name).first()
-        if not sk_obj:
-            sk_obj = Skill.objects.create(name=sk_name, is_active=False)
+    for sk_name in clean_skill_list(skills_input):
+        sk_obj = find_or_create_skill(sk_name, category=job.category)
         JobSkill.objects.get_or_create(job=job, skill=sk_obj, defaults={'is_required': True})
 
 
@@ -5635,12 +5686,12 @@ class RecruiterJobListView(APIView):
                 dept_obj = Department.objects.create(name=dept_name)
 
         # 2. Category (ERD FK -> job_categories.id)
-        category_name = (data.get('category') or '').strip()
-        category_obj = None
-        if category_name:
-            category_obj = JobCategory.objects.filter(name__iexact=category_name).first()
-            if not category_obj:
-                category_obj = JobCategory.objects.create(name=category_name, is_active=True)
+        # A new industry or category typed by the employer is saved and shared, like locations.
+        try:
+            skill_names = clean_skill_list(data.get('skills'))
+            category_obj = resolve_job_category(data.get('industry'), data.get('category'))
+        except CatalogError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
         # 3. Work Mode (ERD FK -> work_modes.id)
         work_mode_str = (data.get('workMode') or '').strip()
@@ -5738,7 +5789,7 @@ class RecruiterJobListView(APIView):
 
         # 11-13. Job location, skills and employment type
         _set_job_location(job, data)
-        _set_job_skills(job, data.get('skills') or [])
+        _set_job_skills(job, skill_names)
         if emp_type_obj:
             JobEmploymentType.objects.get_or_create(job=job, employment_type=emp_type_obj)
 

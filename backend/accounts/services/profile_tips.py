@@ -2,6 +2,7 @@
 Plain-words advice for a candidate's profile, read from what is really on it.
 There is no score here: each item says what is done, or what to add and why it helps.
 """
+from .catalog import candidate_skill_names
 from .job_alerts import alert_prefs
 from .resume_score import default_resume, mentions, resume_text
 
@@ -13,10 +14,7 @@ def _item(key, section, title, detail, done):
 
 
 def _skill_names(profile):
-    names = [cs.skill.name for cs in profile.candidate_skills.all()]
-    if not names:
-        extra = profile.extra_data or {}
-        names = [str(n).strip() for n in (extra.get('programmingLanguages') or []) + (extra.get('technologies') or [])]
+    names = candidate_skill_names(profile)
     seen, unique = set(), []
     for name in names:
         if name and name.lower() not in seen:

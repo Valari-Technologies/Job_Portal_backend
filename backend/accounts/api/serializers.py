@@ -22,6 +22,7 @@ from ..models import (
 )
 from ..services.resume_links import resume_file_url
 from ..services.audit_service import log_audit_event
+from ..services.catalog import CatalogError, candidate_skill_names, clean_skill_name, find_skill
 
 User = get_user_model()
 
@@ -265,17 +266,14 @@ class SkillSerializer(serializers.ModelSerializer):
         return obj.job_skills.count()
 
     def validate_name(self, value):
-        name = value.strip()
-        if not name:
-            raise serializers.ValidationError("Skill name is required.")
-        if len(name) < 2:
-            raise serializers.ValidationError("Skill name must be at least 2 characters long.")
+        try:
+            name = clean_skill_name(value)
+        except CatalogError as exc:
+            raise serializers.ValidationError(str(exc))
 
-        qs = Skill.objects.filter(name__iexact=name)
-        if self.instance:
-            qs = qs.exclude(pk=self.instance.pk)
-        if qs.exists():
-            raise serializers.ValidationError(f"A skill named '{name}' already exists.")
+        existing = find_skill(name)
+        if existing and not (self.instance and existing.pk == self.instance.pk):
+            raise serializers.ValidationError(f"A skill named '{existing.name}' already exists.")
 
         return name
 
@@ -1730,23 +1728,7 @@ class CandidateUserSerializer(serializers.ModelSerializer):
 
     def get_skills(self, obj):
         if hasattr(obj, 'candidate_profile') and obj.candidate_profile:
-            cp = obj.candidate_profile
-            # Check candidate_skills relation
-            if hasattr(cp, 'candidate_skills'):
-                names = [cs.skill.name for cs in cp.candidate_skills.all() if hasattr(cs, 'skill') and cs.skill]
-                if names:
-                    return names
-            # Check extra_data
-            extra = cp.extra_data or {}
-            skills_list = []
-            if extra.get('skills') and isinstance(extra.get('skills'), list):
-                skills_list.extend(extra.get('skills'))
-            if extra.get('programmingLanguages') and isinstance(extra.get('programmingLanguages'), list):
-                skills_list.extend(extra.get('programmingLanguages'))
-            if extra.get('technologies') and isinstance(extra.get('technologies'), list):
-                skills_list.extend(extra.get('technologies'))
-            if skills_list:
-                return list(dict.fromkeys(skills_list))
+            return candidate_skill_names(obj.candidate_profile)
         return []
 
     def get_experiences(self, obj):

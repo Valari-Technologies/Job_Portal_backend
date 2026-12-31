@@ -1,4 +1,5 @@
 from ..models import Education, Experience
+from .catalog import candidate_skill_names
 
 
 def calculate_candidate_profile_completion(candidate_profile, user=None):
@@ -18,9 +19,7 @@ def calculate_candidate_profile_completion(candidate_profile, user=None):
         if isinstance(c, dict) and str(c.get('name') or c.get('title') or '').strip()
     )
     resumes_count = candidate_profile.resumes.count() if hasattr(candidate_profile, 'resumes') else 0
-    db_skills_count = candidate_profile.candidate_skills.count() if hasattr(candidate_profile, 'candidate_skills') else 0
-    if not db_skills_count:
-        db_skills_count = len(extra_data.get('programmingLanguages') or []) + len(extra_data.get('technologies') or [])
+    db_skills_count = len(candidate_skill_names(candidate_profile))
 
     full_name = candidate_profile.full_name or (f"{user.first_name} {user.last_name}".strip() if user else '') or (user.username if user else '')
     avatar_url = bool(user.profile_picture or candidate_profile.profile_photo)

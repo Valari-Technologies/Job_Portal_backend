@@ -7,6 +7,8 @@ sides there is no score at all: experience and location alone say too little.
 """
 from datetime import date
 
+from .catalog import candidate_skill_names
+
 SKILL_WEIGHT = 60
 EXPERIENCE_WEIGHT = 25
 LOCATION_WEIGHT = 15
@@ -19,13 +21,7 @@ def _clean(value):
 
 
 def _candidate_skills(profile):
-    names = {_clean(cs.skill.name) for cs in profile.candidate_skills.all()}
-    if not names:
-        extra = profile.extra_data or {}
-        names = {
-            _clean(name)
-            for name in (extra.get('programmingLanguages') or []) + (extra.get('technologies') or [])
-        }
+    names = {_clean(name) for name in candidate_skill_names(profile)}
     names.discard('')
     return names
 

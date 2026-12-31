@@ -20,6 +20,7 @@ from accounts.services.plan_perks import plan_rank
 from accounts.services.screening import evaluate_answers, public_questions
 from accounts.services.resume_score import resume_fit, resume_text
 from accounts.services.job_match import open_jobs
+from accounts.services.catalog import candidate_skill_names
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +69,7 @@ def _ai_json(user, prompt, system_instruction):
 
 
 def _candidate_skill_names(candidate):
-    return set(s.skill.name.lower() for s in candidate.candidate_skills.all())
+    return set(name.lower() for name in candidate_skill_names(candidate))
 
 
 def _job_card(job, candidate_skills, applied_job_ids):
@@ -305,7 +306,7 @@ def get_candidate_profile_summary(candidate):
     """
     Extracts structured summary of the candidate's real profile data.
     """
-    skills = [s.skill.name for s in candidate.candidate_skills.all()] if hasattr(candidate, 'candidate_skills') else []
+    skills = candidate_skill_names(candidate)
     profile_completion = getattr(candidate, 'profile_completion', 0) or 0
     experiences = list(candidate.experiences.all()) if hasattr(candidate, 'experiences') else []
     educations = list(candidate.educations.all()) if hasattr(candidate, 'educations') else []

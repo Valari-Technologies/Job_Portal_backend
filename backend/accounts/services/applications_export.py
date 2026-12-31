@@ -8,6 +8,7 @@ from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from .catalog import candidate_skill_names
 from .resume_score import resume_fit
 from .screening import screening_summary
 
@@ -70,10 +71,7 @@ def _put(sheet, row, column, value):
 
 
 def _skills(profile):
-    names = [cs.skill.name for cs in profile.candidate_skills.all()]
-    if not names:
-        extra = profile.extra_data or {}
-        names = (extra.get('programmingLanguages') or []) + (extra.get('technologies') or [])
+    names = candidate_skill_names(profile)
     return ', '.join(str(name) for name in names if name)
 
 

@@ -11,6 +11,7 @@ from rest_framework import permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from ..services.catalog import candidate_skill_names
 from ..services.reply_fill import fill, uses
 from ..models import CandidateContact, CandidateProfile, HRProfile, Job, Notification, SavedCandidate
 from ..services.experience import total_years
@@ -77,7 +78,7 @@ def _card(profile, contact, request, saved=None):
         "experience_years": total_years(profile),
         "latest_role": ' at '.join(p for p in (latest.designation, latest.company) if p) if latest else '',
         "education": ', '.join(p for p in (education.degree, education.college) if p) if education else '',
-        "skills": [cs.skill.name for cs in profile.candidate_skills.all()],
+        "skills": candidate_skill_names(profile),
         "expected_salary_min": float(profile.expected_salary_min) if profile.expected_salary_min else None,
         "contacted_at": contact.created_at.isoformat() if contact else None,
         "saved": saved is not None,
@@ -125,13 +126,13 @@ class CandidateSearchView(APIView):
         for word in str(params.get('q') or '').split()[:6]:
             queryset = queryset.filter(
                 Q(full_name__icontains=word) | Q(degree__icontains=word)
-                | Q(candidate_skills__skill__name__icontains=word)
+                | Q(candidate_skills__skill__name__icontains=word) | Q(extra_data__skills__icontains=word)
                 | Q(experiences__designation__icontains=word) | Q(experiences__company__icontains=word)
                 | Q(educations__degree__icontains=word)
             )
         # Every listed skill must be present.
         for skill in [s.strip() for s in str(params.get('skills') or '').split(',') if s.strip()][:8]:
-            queryset = queryset.filter(candidate_skills__skill__name__iexact=skill)
+            queryset = queryset.filter(Q(candidate_skills__skill__name__iexact=skill) | Q(extra_data__skills__icontains=skill))
         location = str(params.get('location') or '').strip()
         if location:
             queryset = queryset.filter(

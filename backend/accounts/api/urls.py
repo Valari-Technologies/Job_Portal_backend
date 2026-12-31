@@ -39,6 +39,9 @@ from .views import (
     SkillAdminListView,
     SkillAdminDetailView,
     SkillStatusUpdateView,
+    SkillMergeView,
+    EmployerVerificationActivityView,
+    JobReviewActivityView,
     JobCategoryPublicListView,
     SkillPublicListView,
     NotificationListView,
@@ -277,6 +280,16 @@ urlpatterns = [
         name='admin_user_status_update'
     ),
     path(
+        'admin/employer-verifications/activity/',
+        EmployerVerificationActivityView.as_view(),
+        name='admin_employer_verification_activity'
+    ),
+    path(
+        'admin/job-reviews/activity/',
+        JobReviewActivityView.as_view(),
+        name='admin_job_review_activity'
+    ),
+    path(
         'admin/employer-verifications/',
         EmployerVerificationQueueView.as_view(),
         name='admin_employer_verification_queue'
@@ -340,6 +353,11 @@ urlpatterns = [
         'admin/skills/<int:pk>/',
         SkillAdminDetailView.as_view(),
         name='admin_skills_detail'
+    ),
+    path(
+        'admin/skills/<int:pk>/merge/',
+        SkillMergeView.as_view(),
+        name='admin_skills_merge'
     ),
     path(
         'admin/skills/<int:pk>/status/',

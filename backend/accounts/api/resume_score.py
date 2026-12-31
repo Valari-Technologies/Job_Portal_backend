@@ -4,6 +4,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from ..models import CandidateProfile, Job
+from ..services.catalog import candidate_skill_names
 from ..services.resume_score import ats_report, default_resume, mentions, resume_fit, resume_text, role_fit
 from .permissions import IsCandidateRole
 
@@ -42,7 +43,7 @@ class CandidateResumeScoreView(APIView):
         text = resume_text(resume)
         if not text:
             return Response({"resume_id": resume.id, "readable": False, "score": None, "checks": [], "skills": []})
-        names = [cs.skill.name for cs in profile.candidate_skills.select_related('skill')]
+        names = candidate_skill_names(profile)
         report = ats_report(text, names)
         target = self._target(request, text, profile, resume)
         quality = report['score']

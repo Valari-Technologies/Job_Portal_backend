@@ -18,7 +18,7 @@ from ..models import (
 )
 from ..services.audit_service import log_audit_event
 from ..services.catalog import (
-    CatalogError, candidate_skill_names, clean_skill_list, find_or_create_skill, merge_skills,
+    CatalogError, candidate_skill_names, clean_skill_list, find_or_create_skill, match_key, merge_skills,
     resolve_job_category, save_candidate_skills,
 )
 from ..services.job_interest import annotate_interest, get_interests
@@ -2701,18 +2701,21 @@ class SkillAdminDetailView(generics.RetrieveUpdateDestroyAPIView):
         )
 
     def destroy(self, request, *args, **kwargs):
+        # A Super Admin may delete a skill even when it is in use: it is removed from the
+        # jobs and candidate profiles that use it (the page's confirm box says how many).
         skill = self.get_object()
-        if skill.candidate_skills.exists():
-            return Response(
-                {"detail": f"Cannot delete skill '{skill.name}' because {skill.candidate_skills.count()} candidate profiles reference it. Deactivate it instead."},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        if skill.job_skills.exists():
-            return Response(
-                {"detail": f"Cannot delete skill '{skill.name}' because {skill.job_skills.count()} job postings reference it. Deactivate it instead."},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
+        jobs_count = skill.job_skills.count()
+        candidates_count = skill.candidate_skills.count()
+        key = match_key(skill.name)
+        for link in skill.candidate_skills.select_related('candidate'):
+            profile = link.candidate
+            extra = dict(profile.extra_data or {})
+            for field in ('skills', 'programmingLanguages', 'technologies'):
+                if isinstance(extra.get(field), list):
+                    extra[field] = [n for n in extra[field] if match_key(n) != key]
+            profile.extra_data = extra
+            profile.save(update_fields=['extra_data'])
+        used = f" It was removed from {jobs_count} job(s) and {candidates_count} candidate profile(s)." if (jobs_count or candidates_count) else ""
         log_audit_event(
             actor=request.user,
             action='SKILL_DELETE',
@@ -2720,7 +2723,7 @@ class SkillAdminDetailView(generics.RetrieveUpdateDestroyAPIView):
             target_id=skill.id,
             target_repr=skill.name,
             outcome='SUCCESS',
-            description=f"Super Admin deleted skill '{skill.name}'",
+            description=f"Super Admin deleted skill '{skill.name}'.{used}",
             request=request
         )
         return super().destroy(request, *args, **kwargs)

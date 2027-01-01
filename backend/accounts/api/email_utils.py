@@ -399,6 +399,10 @@ def send_application_lifecycle_email(application, event_type, extra=None, reques
         ]
         if notes:
             body_paras.append(f"<strong>Interview Notes:</strong> {escape(notes)}")
+        link_pending = str(getattr(inv, 'interview_type', '') or '').upper() == 'ONLINE' and not meeting_link
+        if link_pending and str(getattr(inv, 'status', '') or '').upper() != 'CANCELLED':
+            body_paras.append("The meeting link will be shared with you before the interview. You will get a notification and an email when it is added.")
+            plain += "\nThe meeting link will be shared with you before the interview.\n"
         html = _render_black_bold_html(
             heading=f"Interview {action_word}",
             body_paragraphs_html=body_paras,

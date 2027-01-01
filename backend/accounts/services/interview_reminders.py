@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from django.db import close_old_connections
+from django.db.models import Q
 from django.utils import timezone
 from django.utils.html import escape
 
@@ -121,7 +122,63 @@ def send_due_reminders(now=None):
                 [("Candidate", name), ("Job Title", job.title), ("When", when)] + rows,
                 "Open Interviews", f"{origin}/recruiter/interviews",
             )
+    remind_missing_links(now)
     return reminded
+
+
+LINK_NUDGES = ((1, WINDOW), (2, timedelta(hours=1)))
+
+
+def remind_missing_links(now=None):
+    """Tells the recruiter when an online interview still has no meeting link, a day and an hour before."""
+    from ..api.email_utils import _resolve_frontend_origin
+    from ..api.recruiter_settings import hr_wants
+    from ..models import Interview, Notification
+
+    now = now or timezone.now()
+    today = now.astimezone(IST).date()
+    pending = Interview.objects.filter(
+        status__in=(Interview.Status.SCHEDULED, Interview.Status.RESCHEDULED),
+        interview_type=Interview.InterviewType.ONLINE,
+        scheduled_date__gte=today, scheduled_date__lte=today + timedelta(days=2),
+        link_reminder_stage__lt=2,
+    ).filter(Q(meeting_link__isnull=True) | Q(meeting_link='')).exclude(
+        application__status__in=('REJECTED', 'WITHDRAWN'),
+    ).select_related('application__candidate__user', 'job__hr__user')
+    origin = _resolve_frontend_origin()
+    sent = 0
+    for interview in pending:
+        start = _start(interview)
+        if start <= now:
+            continue
+        stage = max((n for n, window in LINK_NUDGES if start <= now + window), default=0)
+        if stage <= interview.link_reminder_stage:
+            continue
+        # Claim the stage first so two servers do not both send it.
+        claimed = Interview.objects.filter(pk=interview.pk, link_reminder_stage__lt=stage).update(link_reminder_stage=stage)
+        if not claimed:
+            continue
+        sent += 1
+        hr, job = interview.job.hr, interview.job
+        candidate = interview.application.candidate
+        name = candidate.full_name or candidate.user.get_full_name() or 'the candidate'
+        when = _when(start)
+        soon = 'in less than an hour' if stage == 2 else 'within 24 hours'
+        text = f"The interview with {name} for {job.title} is {soon} ({when}) and has no meeting link yet. Add one so the candidate can join."
+        if hr_wants(hr, 'interview_reminders_in_app'):
+            Notification.objects.create(
+                user=hr.user, notification_type='INTERVIEW_LINK_MISSING',
+                title=f"Add a meeting link: {job.title}", message=text,
+                reference_type='Interview', reference_id=interview.id,
+            )
+        if hr_wants(hr, 'interview_reminders_email'):
+            _send(
+                (hr.company_email or hr.user.email or '').strip(), f"Add a meeting link for your interview with {name}",
+                "This interview has no meeting link",
+                [escape(text)], [("Candidate", name), ("Job Title", job.title), ("When", when)],
+                "Add the link", f"{origin}/recruiter/interviews",
+            )
+    return sent
 
 
 def _run_in_background():

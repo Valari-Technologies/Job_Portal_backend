@@ -1262,6 +1262,8 @@ class Interview(models.Model):
     result = models.CharField(max_length=50, choices=Result.choices, default=Result.PENDING)
     # The date and time a reminder was last sent for, so a rescheduled interview is reminded again.
     reminded_for = models.DateTimeField(blank=True, null=True)
+    # How many "add the meeting link" nudges the recruiter has had for the current slot (0, 1 day, 1 hour).
+    link_reminder_stage = models.PositiveSmallIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

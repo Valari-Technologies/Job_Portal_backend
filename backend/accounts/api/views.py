@@ -5034,6 +5034,31 @@ class RecruiterApplicationStatusUpdateView(APIView):
         }, status=status.HTTP_200_OK)
 
 
+def _clean_meeting_link(raw):
+    """Returns (link, error). An empty link is fine: it can be added later."""
+    link = str(raw or '').strip()
+    if not link:
+        return '', None
+    if len(link) > 255:
+        return '', 'The meeting link is too long.'
+    if not link.lower().startswith(('http://', 'https://')) or ' ' in link:
+        return '', 'Enter a full meeting link that starts with https://'
+    return link, None
+
+
+def _tell_candidate_link_added(interview):
+    app = interview.application
+    if not (app and app.candidate and app.candidate.user):
+        return
+    title = app.job.title if app.job else 'your application'
+    Notification.objects.create(
+        user=app.candidate.user, notification_type='INTERVIEW_LINK_ADDED',
+        title=f"Meeting link added for {title}",
+        message=f"The meeting link for your interview for '{title}' on {interview.scheduled_date} is now available. Open My Interviews to join.",
+        reference_type='Interview', reference_id=interview.id,
+    )
+
+
 class RecruiterApplicationScheduleInterviewView(APIView):
     """
     Schedule an interview for an application (PRD Section 24 & 29).
@@ -5055,7 +5080,9 @@ class RecruiterApplicationScheduleInterviewView(APIView):
         scheduled_date = request.data.get('scheduled_date')
         scheduled_time_raw = str(request.data.get('scheduled_time') or '10:00:00').strip()
         location = request.data.get('location', '')
-        meeting_link = request.data.get('meeting_link', '')
+        meeting_link, link_error = _clean_meeting_link(request.data.get('meeting_link', ''))
+        if link_error:
+            return Response({"detail": link_error}, status=status.HTTP_400_BAD_REQUEST)
         phone_number = request.data.get('phone_number', '')
         notes = request.data.get('notes', '')
         round_title = str(request.data.get('round_title') or '').strip()[:120]
@@ -5130,7 +5157,11 @@ class RecruiterApplicationScheduleInterviewView(APIView):
                     user=app.candidate.user,
                     notification_type='INTERVIEW_SCHEDULED',
                     title=f"Interview Scheduled for {app.job.title}",
-                    message=f"An interview ({interview_type}) has been scheduled for '{app.job.title}' on {scheduled_date} at {parsed_time.strftime('%I:%M %p')}.",
+                    message=(
+                        f"An interview ({interview_type}) has been scheduled for '{app.job.title}' on {scheduled_date} at {parsed_time.strftime('%I:%M %p')}."
+                        + (" The meeting link will be shared before the interview."
+                           if str(interview_type).upper() == 'ONLINE' and not meeting_link else "")
+                    ),
                     reference_type='Interview',
                     reference_id=interview.id
                 )
@@ -5338,6 +5369,11 @@ class RecruiterInterviewDetailUpdateView(APIView):
         scheduled_date = request.data.get('scheduled_date')
         scheduled_time = request.data.get('scheduled_time')
         before = _interview_slot(interview)
+        link_given = 'meeting_link' in request.data
+        new_link, link_error = _clean_meeting_link(request.data.get('meeting_link')) if link_given else ('', None)
+        if link_error:
+            return Response({"detail": link_error}, status=status.HTTP_400_BAD_REQUEST)
+        old_link = interview.meeting_link or ''
 
         if interview.application and interview.application.status == Application.Status.WITHDRAWN:
             wanted = str(new_status or interview.status).upper().strip()
@@ -5365,16 +5401,24 @@ class RecruiterInterviewDetailUpdateView(APIView):
                 interview.scheduled_date = scheduled_date
             if scheduled_time:
                 interview.scheduled_time = _parse_interview_time(scheduled_time)
+            if link_given and interview.interview_type == Interview.InterviewType.ONLINE:
+                interview.meeting_link = new_link
 
             interview.save()
             interview.refresh_from_db(fields=['scheduled_date', 'scheduled_time'])
             changed = _interview_slot(interview) != before
             if changed:
+                interview.link_reminder_stage = 0
+                interview.save(update_fields=['link_reminder_stage'])
                 _tell_candidate_about_interview(interview)
             _sync_application_on_interview_change(interview)
 
+        link_changed = (interview.meeting_link or '') != old_link and bool(interview.meeting_link)
+        if link_changed and interview.status != Interview.Status.CANCELLED and not changed:
+            _tell_candidate_link_added(interview)
+
         # Only what the candidate can see is worth an email: a private note is not.
-        if interview.application and (changed or notes is not None):
+        if interview.application and (changed or notes is not None or link_changed):
             from .email_utils import send_application_lifecycle_email
             send_application_lifecycle_email(
                 interview.application,
@@ -5385,6 +5429,7 @@ class RecruiterInterviewDetailUpdateView(APIView):
 
         return Response({
             "message": "Interview updated successfully.",
+            "meeting_link": interview.meeting_link or "",
             "id": str(interview.id),
             "status": interview.status,
             "result": interview.result,
@@ -5463,6 +5508,8 @@ class RecruiterInterviewBulkActionView(APIView):
                 inv.save()
                 inv.refresh_from_db(fields=['scheduled_date', 'scheduled_time'])
                 if _interview_slot(inv) != before:
+                    inv.link_reminder_stage = 0
+                    inv.save(update_fields=['link_reminder_stage'])
                     _tell_candidate_about_interview(inv)
                 _sync_application_on_interview_change(inv)
 
